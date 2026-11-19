@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project Sandbox</title>
+  <link rel="stylesheet" href="/portal.css">
+  <script src="/portal.js" defer></script>
+</head>
+<body>
+<header>
+  <div><span class="eyebrow">ENVIRONMENT WORKSPACE</span><h1>Project Sandbox</h1></div>
+  <div><span id="identity"></span> <button id="logout" hidden>Sign out</button></div>
+</header>
+<p id="status" role="status" aria-live="polite"></p>
+<section id="login-panel">
+  <h2>Sign in</h2>
+  <p>Use the private login token supplied by your sandbox operator. This is not a repository token.</p>
+  <form id="login-form"><label>Login token <input id="login-token" type="password" required autocomplete="off"></label>
+  <button type="submit">Sign in</button></form>
+</section>
+<main id="workspace" hidden>
+  <form id="source-form">
+    <div class="columns">
+      <section class="source-section">
+        <h2>ZIP files</h2>
+        <div id="zip-rows"></div>
+        <button id="add-zip" type="button">+ Add ZIP file</button>
+      </section>
+      <section class="source-section">
+        <h2>Repositories</h2>
+        <div id="repo-rows"></div>
+        <button id="add-repo" type="button">+ Add repository</button>
+      </section>
+    </div>
+    <div class="source-actions">
+      <button id="analyze-project" type="submit">Analyze sources</button>
+      <button id="new-environment" type="button">New environment</button>
+    </div>
+    <p id="analysis-progress" role="status" aria-live="polite"></p>
+  </form>
+  <div class="columns">
+    <section>
+      <h2>JSON 1: Extracted findings</h2>
+      <label>Read-only findings <textarea id="findings-json" rows="24" readonly spellcheck="false" aria-label="JSON 1 extracted findings"></textarea></label>
+    </section>
+    <section>
+      <h2>JSON 2: Required inputs</h2>
+      <label>Editable input values <textarea id="inputs-json" rows="24" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="JSON 2 required inputs" disabled></textarea></label>
+      <div id="input-errors" role="alert" hidden></div>
+      <button id="save-inputs" disabled>Submit inputs</button>
+    </section>
+  </div>
+  <section>
+    <h2>Environment setup</h2>
+    <button id="generate-plan" disabled>Generate setup plan</button>
+    <div id="plan-summary"></div>
+    <label class="inline"><input id="approve-plan" type="checkbox" disabled> I approve the generated setup and its limitations.</label>
+    <button id="provision-project" disabled>Create environment</button>
+    <button id="delete-environment" type="button" hidden>Delete environment</button>
+  </section>
+  <section>
+    <div class="section-title"><h2>Environments</h2><button id="refresh">Refresh environments</button></div>
+    <div id="sessions"><p>No sessions yet.</p></div>
+  </section>
+  <section id="evidence-panel" hidden>
+    <h2>Human test evidence</h2>
+    <p id="evidence-session"></p>
+    <form id="evidence-form">
+      <label>Title <input id="evidence-title" maxlength="200" required></label>
+      <div class="columns">
+        <label>Steps performed <textarea id="evidence-steps" rows="4" maxlength="20000"></textarea></label>
+        <label>Expected result <textarea id="evidence-expected" rows="4" maxlength="20000"></textarea></label>
+      </div>
+      <label>Actual result / observation <textarea id="evidence-actual" rows="4" maxlength="20000"></textarea></label>
+      <label>Your result <select id="evidence-outcome"><option value="observation">Observation</option><option value="passed">Passed</option><option value="failed">Failed</option><option value="blocked">Blocked</option></select></label>
+      <label>Optional screenshot or attachment (up to 8 MiB) <input id="evidence-file" type="file"></label>
+      <button type="submit">Save evidence</button>
+    </form>
+    <pre id="evidence-list"></pre>
+    <details open><summary>Collected logs (bounded excerpts)</summary><pre id="logs"></pre></details>
+  </section>
+</main>
+<footer>Human testing only. Environment equivalence requires reviewed configuration and representative data. Never upload production secrets.</footer>
+</body>
+</html>

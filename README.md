@@ -1,1 +1,426 @@
-# Agent-Driven-Simul
+# Project Sandbox
+
+This document explains what the running simulator does, how to start it, and how one uploaded project moves from source to a prepared Docker environment.
+
+[problem-statement.md](problem-statement.md) and [target-architecture.md](target-architecture.md) are working drafts. They were written while the simulator was being designed. They are not an approved specification. Where they differ from this guide, follow this guide and the current code.
+
+[environment-setup-flow.md](environment-setup-flow.md) explains the current portal path in order. [PLAN.md](PLAN.md) records implementation notes and remaining work.
+
+The product is generic. It is not a special setup for one uploaded application. An uploaded project is evidence. The platform must not invent a start command, a package list, a service, a runtime version, or a cloud identity that the source and the team did not supply.
+
+## 1. What this system is
+
+Project Sandbox prepares a temporary Linux Docker environment so a person can use and test an uploaded application.
+
+An operator starts a local portal. A signed-in user imports one or more ZIP files and/or read-only Git links. A setup agent reads that source and writes findings. The team fills only the values the sandbox cannot supply. The agent then writes a setup plan. After a person approves that plan, the platform provisions it. The person opens the running application, records observations, and stops the environment.
+
+Setup completion means the approved provisioning steps succeeded. It does not mean the application is correct, production-equivalent, or fully exercised.
+
+The system does not:
+
+- Run application workflows, automated tests, or automatic code fixes.
+- Treat a process that stays up as proof that an external service worked.
+- Silently replace a missing service with a mock.
+- Reuse credentials found in the uploaded source.
+- Create cloud resources, tenants, client IDs, or tokens.
+- Guess a runtime version when the source does not state one.
+- Build arbitrary Dockerfiles. If the plan needs a generated image build, that requirement is a blocker.
+
+## 2. Roles
+
+| Role | Responsibility |
+| --- | --- |
+| Operator | Installs Python and Docker, configures the model connection, creates portal users, and starts the controller. |
+| Setup agent | Reads source, produces JSON 1, names the JSON 2 questions, and generates the setup plan. It does not receive saved secret values. |
+| Team | Supplies external service values and any runtime version the source does not establish. Names must match the code. |
+| Platform | Validates findings and plans, encrypts inputs, assigns emulators, provisions Docker, isolates networking, and retains logs. |
+| Tester | Uses the prepared environment and records what was observed. |
+
+## 3. End-to-end flow
+
+```mermaid
+flowchart TD
+    A["Operator starts the portal"] --> B["User signs in"]
+    B --> C["Import ZIP files and/or repository links"]
+    C --> D["Analyze sources"]
+    D --> E["JSON 1: read-only findings"]
+    D --> F["JSON 2: required team values and unknown runtime versions"]
+    F --> G["Submit inputs"]
+    E --> H{"Blocked or unresolved service?"}
+    H -->|Yes| I["Resolve simulator setup"]
+    H -->|No| J["Generate setup plan"]
+    G --> J
+    I --> J
+    J --> K["Review summary and limitations"]
+    K --> L["Approve and create environment"]
+    L --> M["Human uses the application and records evidence"]
+    L -->|Provisioning fails| N["Failure and logs are retained. Do not invent a new command."]
+    M --> O["Stop environment"]
+```
+
+The portal does not wait for a full execution plan before showing findings. JSON 1 and JSON 2 appear after analysis. Planning starts only after required values are present.
+
+## 4. Prerequisites
+
+Run the controller on the host. Application containers run on a Linux Docker engine.
+
+- Python 3.12 or newer. On the current Windows machine use `py -3.13`. Bare `python` may select an older installation.
+- The pinned controller dependencies in [requirements.txt](requirements.txt).
+- A running Linux Docker Engine 28 or newer. `docker version` must show a Linux server, not only a Docker CLI.
+- Git, for repository intake.
+- A local state directory that is not synchronized. Do not put the SQLite database under OneDrive or a network share.
+- An approved model connection that supports tool calling and strict structured output. There is no model-free analysis fallback.
+
+On Windows, finish Docker Desktop's Linux backend setup before using this tool. This repository does not install WSL, enable Windows features, or restart the machine.
+
+Supported workloads are Linux-compatible HTTP applications, APIs, and background workers whose images and commands are compatible with the runner. Windows desktop applications, real hardware, native client protocols, and arbitrary cloud infrastructure are not reproduced.
+
+## 5. First-time setup
+
+Run these commands from the repository root, `agentic-simulation`.
+
+```powershell
+py -3.13 -m pip install -r requirements.txt
+py -3.13 -B -m platform build-platform-images
+py -3.13 -B -m platform create-user --name alice
+```
+
+`create-user` prints a random login token once. Share it through a secure channel. Only a hash is stored. Do not put the token in chat, email, or source control.
+
+Create or update the ignored root `.env` file before analysis. Process environment variables override the file. Do not commit this file. Do not paste its values into chat.
+
+```text
+SANDBOX_MODEL_ENDPOINT=
+SANDBOX_MODEL_NAME=
+SANDBOX_MODEL_API_KEY=
+SANDBOX_MODEL_API_VERSION=
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `SANDBOX_MODEL_ENDPOINT` | Approved HTTPS model API base URL. Use an Azure OpenAI or OpenAI-compatible chat base URL, not a project-management URL and not a full chat-completions request URL. |
+| `SANDBOX_MODEL_NAME` | Existing deployment or model name. It must support tool calling and strict structured outputs. |
+| `SANDBOX_MODEL_API_KEY` | Operator credential. Enter it only in the ignored file or the controller process environment. |
+| `SANDBOX_MODEL_API_VERSION` | Required for a legacy versioned Azure OpenAI endpoint. Leave empty for an OpenAI-compatible `/v1` endpoint or an Azure `/openai/v1` endpoint. |
+
+This model connection belongs to the operator. It is not an application setting and it is not injected into the uploaded project.
+
+Optional operator budgets, also read from `.env` or the process environment:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SANDBOX_MODEL_TOKEN_LIMIT` | `0` | No application cumulative-token cap. A positive value limits reported tokens for one pass. |
+| `SANDBOX_MODEL_MAX_OUTPUT_TOKENS` | `0` | No explicit output-token limit is sent. The provider limit still applies. |
+| `SANDBOX_MODEL_MAX_CALLS` | `96` | Maximum logical model requests per pass. HTTP 429 retries do not advance this counter. |
+| `SANDBOX_MODEL_TIMEOUT` | `1800` | Seconds allowed for one pass. One request waits at most 300 seconds, or less if the pass deadline is closer. |
+| `SANDBOX_MODEL_CONTEXT_BYTES` | `0` | No application conversation-byte cap. Bytes are not tokens. |
+| `SANDBOX_MODEL_MAX_INVALID_RESULTS` | `0` | No fixed cutoff for rejected final submissions. Validation is always enforced. |
+| `SANDBOX_DOCUMENTATION_HOSTS` | built-in public hosts | Optional comma-separated host allowlist for compatibility documents. An empty value disables lookup. |
+| `SANDBOX_GIT_TOKEN` | unset | Optional read-only token for private Git intake. Never commit it. |
+
+A zero budget does not mean unlimited provider capacity. Deployment throughput, context limits, source limits, cancellation, and the pass bounds still apply.
+
+## 6. Start, restart, and stop the portal
+
+Start from `agentic-simulation`:
+
+```powershell
+py -3.13 -B -m platform serve --memory-mb 12288 --cpus 6
+```
+
+Wait until the log says:
+
+```text
+Portal ready: http://localhost:8088
+```
+
+Open that address and sign in with the issued token.
+
+| Port | Purpose |
+| --- | --- |
+| `8088` | Portal. Sign-in, intake, JSON 1, JSON 2, plan approval, and session list. |
+| `8089` | Application gateway. Each running application uses a separate origin such as `SESSION_ID-0.sandbox.localhost:8089`. |
+
+`--memory-mb` and `--cpus` are the host reservation available to environments, not a guarantee that every plan will fit. The defaults are 4096 MiB and 4 CPUs. The command above matches the larger local reservation used for recent runs. Lower it if the host cannot spare that capacity.
+
+To run a second controller beside an existing one:
+
+```powershell
+py -3.13 -B -m platform serve --port 8092 --gateway-port 8093 --apps-port 8093
+```
+
+Use `http://localhost:8092/` for that instance. Do not point an old browser session at a new controller.
+
+Stopping the controller also requests a stop for environments it is supervising. Finish or accept that stop before restarting after a code change. A refresh does not load new Python code. The portal process must be restarted.
+
+Default state location:
+
+- Windows: `%LOCALAPPDATA%\SandboxRunner`
+- Linux: `$XDG_STATE_HOME/sandbox-runner` or `~/.local/state/sandbox-runner`
+
+Override it on every command with the same `--state-root`. The directory contains `state.sqlite3`, imported sources, encrypted inputs, and `reports`.
+
+## 7. Run one environment in the portal
+
+1. Sign in.
+2. In **ZIP files**, choose the first archive and use **+ Add ZIP file** for related archives. In **Repositories**, paste an HTTPS link and use **+ Add repository** for more links. Either or both source types may be used. Five or six uploads is an estimate, not a cap.
+3. Click **Analyze sources**. This imports the current selection and starts model analysis. Analysis does not start merely because `.env` was loaded.
+4. Read **JSON 1**. It is read-only. It shows components, entrypoints, dependencies, evidence, and which settings the platform or the team owns.
+5. Fill **JSON 2** and click **Submit inputs**. Replace each required `null` with the real value. Leave `{"$secret":"configured"}` unchanged when retaining a previously saved secret. Do not rename keys.
+6. Click **Generate setup plan**. If findings are blocked, the same button becomes **Resolve simulator setup**. Resolution reassesses unresolved source decisions and keeps compatible saved answers. New required answers pause planning.
+7. Read the summary, commands, services, and limitations. Tick **I approve the generated setup and its limitations**.
+8. Click **Create environment**. Wait until the environment is prepared. Open the application from its separate authenticated origin.
+9. Use the application manually. Record steps, expected result, actual result, and an outcome of observation, passed, failed, or blocked. Attach a file only when useful.
+10. Click **Stop environment** when finished. Download or inspect the retained report. **New environment** clears the current intake view. It does not stop an environment that is already running.
+
+There is no saved-project picker. A `?project=PROJECT_ID` URL reopens that owned setup after refresh, subject to normal sign-in and ownership checks. A new environment requires a fresh import.
+
+## 8. JSON 1 and JSON 2
+
+JSON 1 is the analysis. JSON 2 is the question list. They are project-specific. Do not add a fixed set of endpoint or key fields.
+
+JSON 2 asks for two kinds of information:
+
+- A service the sandbox cannot simulate, using the exact name the program reads from the environment or from a secret map.
+- A runtime version that is not explicitly established in the source. Those answers go in `setup.runtime_versions`. They are setup metadata. They are not injected as application environment variables.
+
+A value is a question only when all of these are true:
+
+- The running program reads that exact name. A dictionary key passed indirectly, a commented-out read, a test file, or a JSON field such as `data.get("base_url")` is not a question.
+- The source does not already provide a usable value. An empty string is not a usable default.
+- The sandbox cannot simulate that service. Redis, Cosmos DB, and the other registered emulators stay platform-owned. The team is not asked for their local addresses or generated keys.
+- The setting is required. A process that remains running does not make an external input optional.
+
+`null` in JSON 2 means unanswered. It is not a known URL or key. Required empty values are rejected. Supplied credentials are marked `supplied_unverified`. Accepting the format does not prove the external service accepted the credential.
+
+Example shape. Identifiers and names always come from the current analysis:
+
+```json
+{
+  "analysis_id": "<current-analysis-id>",
+  "components": [
+    {
+      "repository_id": "<repository-id>",
+      "component_id": "<component-id>",
+      "values": {
+        "SERVICE_ENDPOINT": null,
+        "SERVICE_API_KEY": null
+      }
+    }
+  ],
+  "setup": {
+    "runtime_versions": [
+      {
+        "repository_id": "<repository-id>",
+        "component_id": "<component-id>",
+        "versions": {
+          "python": null
+        }
+      }
+    ]
+  }
+}
+```
+
+If the source already states Python 3.11, the platform keeps 3.11 and does not ask. If it does not state a version, the team must supply one. The planner must not try a nearby version.
+
+## 9. Services the sandbox can simulate
+
+An emulator is attached only when source evidence shows that the program uses that client. Sharing a file, or a name appearing in a test, is not enough. The register is closed. A service that is not listed here is external unless the findings explicitly assess another compatible local substitute.
+
+| ID | Service | Image | Port | Boundary |
+| --- | --- | --- | --- | --- |
+| `redis` | Redis | `redis:7.4.2-alpine` | 6379 | Redis protocol only. |
+| `valkey` | Valkey | `valkey/valkey:8.0.1` | 6379 | Valkey protocol only. |
+| `memcached` | Memcached | `memcached:1.6-alpine` | 11211 | Memcached protocol only. |
+| `postgres` | PostgreSQL | `postgres:16.6-alpine` | 5432 | PostgreSQL only. |
+| `mysql` | MySQL and MariaDB | `mysql:8.4.4` | 3306 | MySQL protocol only. |
+| `mssql` | SQL Server | `mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04` | 1433 | SQL Server 2022 Linux. |
+| `mongo` | MongoDB | `mongo:7.0.14` | 27017 | MongoDB protocol only. |
+| `cosmos` | Cosmos DB | `mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview` | 8081 | Emulator only. |
+| `blob` | Blob storage | Azurite | 10000 | Blob operations only. |
+| `queue` | Azure Storage Queue | Azurite | 10001 | Queue operations only. |
+| `table` | Azure Storage Table | Azurite | 10002 | Table operations only. |
+| `s3` | S3-compatible storage | MinIO | 9000 | S3 API only. Not Azure Blob. |
+| `servicebus` | Azure Service Bus | Service Bus emulator plus SQL Server | 5672 | Emulator only. |
+| `eventhubs` | Azure Event Hubs | Event Hubs emulator plus Azurite | 5672 | Emulator only. |
+| `rabbitmq` | RabbitMQ | `rabbitmq:3.13-management-alpine` | 5672 | AMQP only. |
+| `kafka` | Kafka | `apache/kafka:3.8.0` | 9092 | Kafka protocol only. |
+| `nats` | NATS | `nats:2.10.22` | 4222 | NATS protocol only. |
+| `mqtt` | MQTT | `eclipse-mosquitto:2.0.21` | 1883 | Local broker only. |
+| `activemq` | ActiveMQ | `apache/activemq-classic:5.18.6` | 61616 | OpenWire only. |
+| `elasticsearch` | Elasticsearch | `elasticsearch:8.15.3` | 9200 | Elasticsearch API only. Not Azure AI Search. |
+| `opensearch` | OpenSearch | `opensearchproject/opensearch:2.17.1` | 9200 | OpenSearch API only. |
+| `solr` | Solr | `solr:9.7.0` | 8983 | Solr only. |
+| `qdrant` | Qdrant | `qdrant/qdrant:v1.12.1` | 6333 | Qdrant only. |
+| `milvus` | Milvus | `milvusdb/milvus:v2.4.13` | 19530 | Standalone only. |
+| `dynamodb` | DynamoDB Local | `amazon/dynamodb-local:2.5.2` | 8000 | DynamoDB Local only. |
+| `localstack` | LocalStack | `localstack/localstack:3.8.0` | 4566 | LocalStack AWS APIs only. |
+| `couchdb` | CouchDB | `couchdb:3.4.2` | 5984 | CouchDB only. |
+| `neo4j` | Neo4j | `neo4j:5.26.0` | 7687 | Bolt only. |
+| `cassandra` | Cassandra | `cassandra:5.0.2` | 9042 | Single node only. |
+| `firebase` | Firebase emulators | `andreysenov/firebase-tools:13.15.1` | 4000 | Emulator suite only. |
+| `keycloak` | Keycloak | `quay.io/keycloak/keycloak:26.0.5` | 8080 | Local Keycloak with its database. |
+| `smtp` | Mail catcher | `axllent/mailpit:v1.21` | 1025 | Local SMTP only. Mail is not delivered externally. |
+| `wiremock` | WireMock | `wiremock/wiremock:3.9.1` | 8080 | HTTP stub only. |
+| `mockserver` | MockServer | `mockserver/mockserver:5.15.0` | 1080 | HTTP stub only. |
+
+Azure Data Lake, Azure AI Search, Azure OpenAI, and other external HTTP APIs are not in this register. `DefaultAzureCredential` is also not simulated. The container has no managed identity, Azure CLI login, or interactive browser login. The platform must not invent a tenant, client ID, or token. Those values can be requested only when the program reads them and the team has real values to enter. Supplying them still does not create a local Data Lake.
+
+The platform owns emulator endpoints and generated local credentials. A team question for a simulated service is a defect in the question list, not a request the team should answer.
+
+## 10. What happens during creation
+
+After approval, the runner:
+
+1. Checks Docker and creates an internal `manual` network plus an `egress` network.
+2. Starts the platform proxy. It allows public HTTP on port 80 and HTTPS CONNECT on port 443. It denies private, loopback, link-local, and metadata destinations, including `169.254.169.254`.
+3. Starts each approved emulator and waits for its readiness probe.
+4. Copies the imported source into the application container. Host source directories are not mounted.
+5. Runs the approved install commands. Install-time internet uses the same protected proxy. Runtime secrets are not injected during installation.
+6. Starts the application with `sleep infinity`, then executes the approved start command. The platform does not invent that command.
+7. Marks the environment prepared when the planned probes pass.
+
+Container names start with `sandbox-runner-` and carry `sandbox-runner=1` and `sandbox-job=<session id>`.
+
+Readiness is a process or TCP probe. It is not a business-workflow test. A learner that starts and then skips a cycle because an external call failed can still be marked prepared.
+
+Generated files, when allowed, stay under `.sandbox/`. Uploaded repository files are not rewritten. Arbitrary Dockerfile builds are not supported.
+
+## 11. Networking and secrets
+
+Build the proxy image once, and again after its definition changes:
+
+```powershell
+py -3.13 -B -m platform build-platform-images
+```
+
+Workloads must honor the proxy environment variables injected by the runner. Arbitrary TCP, UDP, private endpoints, and real-time media protocols are not covered by this proxy.
+
+Team secrets are encrypted before they are stored. The portal returns `{"$secret":"configured"}` instead of the value. On Windows the encryption key is protected with DPAPI for the service account. On Unix it is an owner-only key file. This is not a remote managed vault. Protect the state directory and the account that runs the portal.
+
+The model receives setting names and availability. It does not receive submitted secret values, ciphertexts, or human test evidence.
+
+Stopping an environment removes its containers, temporary volumes, networks, and prepared images. Shared base images remain cached. Source snapshots, project records, encrypted inputs, session records, and reports remain on the host until an operator deletes the finished project or session from the portal.
+
+## 12. Operator commands
+
+All commands accept `--state-root`. Use the same directory the portal uses.
+
+```powershell
+py -3.13 -B -m platform serve --port 8088 --gateway-port 8089 --memory-mb 12288 --cpus 6
+py -3.13 -B -m platform build-platform-images
+py -3.13 -B -m platform create-user --name alice
+py -3.13 -B -m platform create-user --name alice --rotate
+py -3.13 -B -m platform revoke-user --name alice
+py -3.13 -B -m platform import-source --user alice --zip .\upload.zip
+py -3.13 -B -m platform import-source --user alice --repo https://github.com/example/project --ref main
+py -3.13 -B -m platform inspect-project --source .\examples\manual_web
+py -3.13 -B -m platform session-status --id SESSION_ID
+py -3.13 -B -m platform stop-session --id SESSION_ID
+py -3.13 -B -m platform recover-session --id SESSION_ID
+py -3.13 -B -m platform reap-sessions
+```
+
+Rotation and revocation invalidate existing login and browser grants. Revocation does not erase reports or silently destroy active sessions. Stop those sessions separately.
+
+Repository intake allows `github.com`, `dev.azure.com`, and `gitlab.com` unless `--git-hosts` replaces that list.
+
+The included [examples/manual_web](examples/manual_web) application is a small manual-profile example, not the portal. For a trusted local operator, the foreground CLI path is:
+
+```powershell
+$review = py -3.13 -B -m platform validate-profile --source .\examples\manual_web --profile .\examples\manual_web\profile.json | ConvertFrom-Json
+py -3.13 -B -m platform start-session --source .\examples\manual_web --profile .\examples\manual_web\profile.json --approval $review.approval
+```
+
+Normal project work should use the portal. The CLI profile path does not replace analysis, JSON 2, or plan approval.
+
+Shared-host examples are in [deployment](deployment): an nginx example, a portal service unit, and a reaper service. They are deployment templates. They are not required for the local Windows portal.
+
+## 13. Code map
+
+| Path | Responsibility |
+| --- | --- |
+| [platform/cli.py](platform/cli.py) | Operator commands. |
+| [platform/web.py](platform/web.py) and [platform/web](platform/web) | Portal, gateway, and browser assets. |
+| [platform/controller.py](platform/controller.py) | Project lifecycle: import, analysis, inputs, planning, provisioning, and stop. |
+| [platform/setup_agent.py](platform/setup_agent.py) and [platform/agent](platform/agent) | Model loop, tools, and instructions. |
+| [platform/stages](platform/stages) | Analysis and plan stages. |
+| [platform/setting_facts.py](platform/setting_facts.py) | Detects real environment and secret-map reads. |
+| [platform/source_evidence.py](platform/source_evidence.py) | Checks findings against source and ignores test paths. |
+| [platform/project_inputs.py](platform/project_inputs.py) | Decides which names JSON 2 asks for and validates submitted values. |
+| [platform/emulators.py](platform/emulators.py) | Closed emulator register and assignment. |
+| [platform/environment.py](platform/environment.py) | Docker execution. |
+| [platform/egress.py](platform/egress.py) | Platform proxy image and destination policy. |
+| [platform/sessions.py](platform/sessions.py) | Session state, stop, recovery, and reports. |
+| [platform/storage.py](platform/storage.py) and [platform/auth.py](platform/auth.py) | State, approval, and login tokens. |
+| [tests](tests) | Tests of this platform, not tests of an uploaded application. |
+
+Intake limits are 64 MiB and 10,000 files combined, and 8 MiB for one stored file. Analysis text reads are additionally bounded. Analysis currently supports up to 16 detected application components. These are host and contract limits, not a claim that five or six ZIP files is the maximum intake.
+
+## 14. Current boundaries
+
+These are current limits of the running code.
+
+- A prepared environment is not an application test result.
+- If creation fails, the log is retained. The platform does not invent a different start command, package list, or service, and it does not automatically send that log back to the agent. Review the log, then use **Resolve simulator setup** or **Generate setup plan** again if a new plan is needed.
+- Generated Dockerfile builds, writing required file settings into a generated `.sandbox/` copy, HTTP business readiness checks, single sign-on, quotas, an audit log, and a managed secret vault are not implemented. See [PLAN.md](PLAN.md).
+- JSON 2 cannot see a setting whose name is only a dictionary key passed through `os.getenv(variable)`, or a read that the uploaded project has commented out. That is a source-evidence limit. Do not add the name by hand for one project.
+- Emulator connection strings must match the protocol the client uses. A Redis client expecting `redis://` must not be given an `http://` address. Verify injected non-secret bindings when a simulated client fails.
+- Platform-owned values must be real local values. An empty placeholder such as `""` is not an account name or filesystem name.
+- External calls can be denied by the proxy when they target a private, metadata, or otherwise disallowed destination. A 403 from the proxy is a network-policy result, not proof that the credential was rejected by the remote service.
+- Live model quality, external credential correctness, and uploaded application behavior still require human review.
+
+## 15. Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| `python` fails or imports the wrong packages | Use `py -3.13` from `agentic-simulation`. |
+| Portal does not open | Confirm the log says `Portal ready: http://localhost:8088`. Another process may own 8088 or 8089. |
+| Analysis says the model is unavailable | Check `.env` or the process environment. Restart the portal after changing process environment variables. File changes are read for the next analysis. |
+| Analysis fails after a correction | Read the progress and error text. Invalid findings are rejected. Retry analysis. Do not weaken validation for one upload. |
+| JSON 2 asks for a name the team cannot match | Confirm the program reads that exact environment or secret-map name. A JSON field or a test-only name should not be there. |
+| JSON 2 does not ask for a service the team expected | Confirm the running code reads the name. A commented-out read, an indirect `os.getenv(variable)`, or a service the register emulates will not be a team question. |
+| Environment is prepared but the application skips work | Read the application container log. A failed external call can leave the process running. |
+| Proxy returns 403 | The destination may be private, metadata, malformed, or otherwise denied. This is expected for instance metadata. |
+| Code change has no effect | Restart `platform serve`. A browser refresh keeps the old process. |
+| SQLite errors or file locks | Move `--state-root` off OneDrive and other synchronized folders. |
+
+Useful read-only checks:
+
+```powershell
+docker version
+docker ps -a --filter label=sandbox-runner=1
+py -3.13 -B -m platform session-status --id SESSION_ID
+```
+
+Do not print environment values from a running container into chat. They can contain team secrets.
+
+## 16. Tests of the platform
+
+These commands test the simulator itself. They do not certify an uploaded business application.
+
+```powershell
+py -3.13 -B -m unittest discover -v
+node --test tests/portal_state.test.cjs
+```
+
+Docker-backed platform checks:
+
+```powershell
+$env:RUN_DOCKER_TESTS = '1'
+py -3.13 -B -m unittest discover -v
+Remove-Item Env:RUN_DOCKER_TESTS
+```
+
+## 17. Start checklist
+
+- Confirm Docker reports a running Linux server, Engine 28 or newer.
+- Install the pinned requirements with Python 3.13.
+- Build the platform proxy image.
+- Place the model connection in the ignored `.env` or the process environment. Confirm `.env` is not committed.
+- Create portal users and deliver tokens securely.
+- Start the portal and sign in at `http://localhost:8088`.
+- Run one known small upload through analysis, JSON 2, approval, creation, use, and stop.
+- Confirm state and reports are under `%LOCALAPPDATA%\SandboxRunner`, not under OneDrive.
+- Keep question-rule changes generic to every uploaded project. [problem-statement.md](problem-statement.md) and [target-architecture.md](target-architecture.md) are drafts, not the running specification.

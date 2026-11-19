@@ -1,0 +1,36 @@
+# Replace example domains and certificate paths. Backends remain loopback-only.
+map $http_upgrade $sandbox_connection_upgrade {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 443 ssl;
+    server_name portal.testing.example;
+    ssl_certificate /etc/sandbox/tls/portal.crt;
+    ssl_certificate_key /etc/sandbox/tls/portal.key;
+    client_max_body_size 64m;
+    location / {
+        proxy_pass http://127.0.0.1:8088;
+        proxy_set_header Host $http_host;
+        proxy_read_timeout 360s;
+    }
+}
+
+server {
+    listen 443 ssl;
+    server_name *.apps.testing.example;
+    ssl_certificate /etc/sandbox/tls/apps.crt;
+    ssl_certificate_key /etc/sandbox/tls/apps.key;
+    client_max_body_size 16m;
+    # Do not log one-time application-entry tickets.
+    access_log off;
+    location / {
+        proxy_pass http://127.0.0.1:8089;
+        proxy_set_header Host $http_host;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $sandbox_connection_upgrade;
+        proxy_read_timeout 360s;
+    }
+}

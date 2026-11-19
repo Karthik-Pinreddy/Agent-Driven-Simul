@@ -1,0 +1,21 @@
+"""Stage 1. The agent names programs and links. It uses the fact pack."""
+
+FACT_PACK_RULE = (
+    "The fact_pack lists the clients, manifests, runtimes, programs, settings, and parameters found in each upload. "
+    "Submit finish_analysis from this pack. Read another file only when a runtime version is null or you must cite a line the pack does not list. "
+    "A service to simulate is one of the clients. Do not invent a service from a folder name, a variable name, an HTTP path, or a comment. "
+    "A setup input must be a name in settings. A name in parameters is a function parameter and is not a setup input. "
+    "A setting with has_default true has a usable source value and is optional, except a name in start_blocks. "
+    "An empty string is not a usable value. "
+    "JSON 2 asks for inputs of a service this sandbox cannot simulate, and for runtime versions the source does not state. "
+    "A process that stays up does not make an external service input optional. "
+    "Do not ask for an address, key, or account of a service in the simulator set. The platform supplies those. "
+    "Do not use a dotenv file as the question list. "
+    "start_blocks is a setting the staying program exits on while the value is empty. It is a required team input. "
+    "Mark a dependency external only with local_assessment outcome incompatible and at least one unmet capability. "
+    "If you have not assessed that dependency, use unknown. "
+    "A program entry with stays true listens or loops, and that file can be the process that stays up. "
+    "A program entry with exits true runs and the process ends. A file that is not listed is a library, not the start command. "
+    "missing_imports names a module imported by a file in the upload when that module file is not in the upload. "
+    "Do not start the program by importing a package listed there."
+)

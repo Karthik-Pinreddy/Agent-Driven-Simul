@@ -1,0 +1,506 @@
+'use strict';
+const element = id => document.getElementById(id);
+let project = null;
+let inputsDirty = false;
+let agent = {configured: false};
+let importing = false;
+let environmentCreated = false;
+let sourceImports = new WeakMap();
+let projectRefreshing = false;
+let selectedSession = null;
+let signedIn = false;
+let refreshing = false;
+let sessionRevision = '';
+
+function displayedFindings(data) {
+  const ready = data.findings;
+  const populated = ready && [ready.applications, ready.connections, ready.containers, ready.ask_team, ready.blockers]
+    .some(items => Array.isArray(items) && items.length);
+  if (populated) return ready;
+  const analysis = data.analysis;
+  if (!analysis?.components) return ready || null;
+  const applications = [];
+  const ask = [];
+  for (const component of analysis.components) {
+    for (const [runtime, version] of Object.entries(component.runtimes || {})) {
+      applications.push({name: component.component_id, runtime, version});
+    }
+    for (const [name, requirement] of Object.entries(component.input_requirements || {})) {
+      if (requirement.provided_by === 'team' && requirement.required) {
+        ask.push({component: component.component_id, name, reason: requirement.reason || ''});
+      }
+    }
+  }
+  return {
+    applications,
+    connections: (analysis.connections || []).map(item => ({from: item.source, to: item.target, how: item.description || ''})),
+    containers: (analysis.emulator_containers || []).map(item => ({service: item.service, image: item.image, port: item.port, limitation: item.limitation || ''})),
+    ask_team: ask,
+    blockers: analysis.blockers || []
+  };
+}
+
+function environmentWasCreated(state, previous) {
+  if (state === 'setup_failed') return false;
+  return previous || state === 'environment_prepared' || state === 'environment_stopped';
+}
+
+function requiredInputsAvailable(data) {
+  return Boolean(data.inputs?.components?.some(component => Object.keys(component.values || {}).length) ||
+    data.inputs?.setup?.runtime_versions?.some(component => Object.keys(component.versions || {}).length));
+}
+
+function runtimeInputsComplete(data) {
+  return !data.needs_runtime_inputs && (data.inputs?.setup?.runtime_versions || []).every(component =>
+    Object.values(component.versions || {}).every(value => typeof value === 'string' && value.trim()));
+}
+
+function setupIsBlocked(data) {
+  return data.state === 'blocked' || Boolean(data.analysis?.blockers?.length);
+}
+
+function canRequestSetup(data) {
+  return Boolean(data.analysis) && ['blocked', 'inputs_saved', 'analyzed', 'plan_ready', 'setup_failed', 'plan_failed'].includes(data.state) &&
+    (data.needs_source_review || (runtimeInputsComplete(data) && (data.inputs?.components || []).every(component => Object.values(component.values || {}).every(value =>
+      value !== null && value !== undefined && !(typeof value === 'string' && !value.trim())))));
+}
+
+function projectStatus(data) {
+  const statuses = {
+    analyzing: 'Analyzing the project.',
+    analyzed: 'Analysis complete.',
+    needs_inputs: 'Analysis complete. Add the required inputs.',
+    analysis_failed: 'Analysis failed.',
+    blocked: 'Setup is blocked. Review JSON 1.',
+    planning: 'Generating the setup plan.',
+    plan_ready: 'Setup plan is ready for review.',
+    plan_failed: 'Setup plan failed.',
+    provisioning: 'Creating the environment.',
+    setup_failed: 'Environment creation failed.',
+    environment_prepared: 'Environment is ready.',
+    environment_stopped: 'Environment stopped.'
+  };
+  const text = statuses[data.state];
+  const failed = ['analysis_failed', 'plan_failed', 'setup_failed'].includes(data.state);
+  const detail = failed && data.error ? String(data.error) : '';
+  return text ? {text, detail, error: failed || data.state === 'blocked'} : null;
+}
+
+function message(text, error = false, detail = '') {
+  const status = element('status');
+  status.replaceChildren();
+  if (text) status.append(document.createTextNode(text));
+  if (text && detail) {
+    const reason = document.createElement('span');
+    reason.className = 'failure-reason';
+    reason.textContent = detail;
+    status.append(reason);
+  }
+  status.hidden = !text;
+  status.classList.toggle('error', Boolean(text) && error);
+}
+async function request(path, options = {}) {
+  const response = await fetch(path, {credentials: 'same-origin', ...options});
+  const data = await response.json();
+  if (!response.ok) {
+    const error = new Error(data.error || `Request failed (${response.status})`);
+    error.fields = data.fields || [];
+    throw error;
+  }
+  return data;
+}
+const post = (path, data) => request(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)});
+async function action(work) {
+  try { await work(); } catch (error) {
+    message(error.message, true);
+    const errors = element('input-errors');
+    errors.replaceChildren();
+    errors.hidden = !error.fields?.length;
+    for (const field of error.fields || []) paragraph(errors, `${field.component_id} / ${field.section === 'runtime_versions' ? 'Runtime ' : ''}${field.variable}: ${field.message}`);
+  }
+}
+function addSourceRow(kind) {
+  const container = element(`${kind}-rows`);
+  const row = document.createElement('div');
+  row.className = 'source-row';
+  const label = document.createElement('label');
+  const title = document.createElement('span');
+  const input = document.createElement('input');
+  input.type = kind === 'zip' ? 'file' : 'url';
+  input.className = 'source-input';
+  if (kind === 'zip') input.accept = '.zip';
+  else {
+    input.placeholder = 'https://github.com/team/project/tree/branch';
+    input.autocomplete = 'off';
+  }
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'remove-source';
+  remove.textContent = 'Remove';
+  remove.addEventListener('click', () => {
+    row.remove();
+    if (!container.children.length) addSourceRow(kind);
+    renumberSources(kind);
+  });
+  label.append(title, input);
+  row.append(label, remove);
+  container.appendChild(row);
+  renumberSources(kind);
+  return input;
+}
+function renumberSources(kind) {
+  for (const [index, row] of Array.from(element(`${kind}-rows`).children).entries()) {
+    const name = `${kind === 'zip' ? 'ZIP file' : 'Repository link'} ${index + 1}`;
+    row.querySelector('span').textContent = name;
+    row.querySelector('input').setAttribute('aria-label', name);
+    row.querySelector('button').setAttribute('aria-label', `Remove ${name}`);
+  }
+}
+function updateSourceControls() {
+  const busy = importing || ['analyzing', 'planning', 'provisioning'].includes(project?.state);
+  for (const control of document.querySelectorAll('.source-section input, .source-section button')) control.disabled = busy || Boolean(project);
+  element('analyze-project').disabled = busy || inputsDirty || environmentCreated;
+  element('new-environment').disabled = busy;
+}
+function resetIntake() {
+  project = null;
+  inputsDirty = false;
+  environmentCreated = false;
+  sourceImports = new WeakMap();
+  for (const kind of ['zip', 'repo']) {
+    element(`${kind}-rows`).replaceChildren();
+    addSourceRow(kind);
+  }
+  for (const identity of ['findings-json', 'inputs-json']) element(identity).value = '';
+  for (const identity of ['inputs-json', 'save-inputs', 'generate-plan', 'approve-plan', 'provision-project']) element(identity).disabled = true;
+  element('delete-environment').hidden = true;
+  element('approve-plan').checked = false;
+  element('analysis-progress').textContent = '';
+  element('plan-summary').replaceChildren();
+  element('input-errors').replaceChildren();
+  element('input-errors').hidden = true;
+  updateSourceControls();
+}
+async function importSources() {
+  const selected = [];
+  for (const input of document.querySelectorAll('.source-input')) {
+    const value = input.type === 'file' ? input.files[0] : input.value.trim();
+    if (value) selected.push({input, value});
+  }
+  if (!selected.length) throw new Error('Add at least one ZIP file or repository link.');
+  const sources = [];
+  for (const {input, value} of selected) {
+    const cached = sourceImports.get(input);
+    if (cached?.value === value) {
+      sources.push(cached.source);
+      continue;
+    }
+    let source;
+    if (input.type === 'file') {
+      if (value.size > 64 * 1024 * 1024) throw new Error(`${value.name} exceeds the 64 MiB ZIP upload limit.`);
+      message(`Importing ${value.name}...`);
+      source = await request('/api/sources/zip', {method: 'POST', headers: {'Content-Type': 'application/zip', 'X-Filename': encodeURIComponent(value.name)}, body: value});
+    } else {
+      message(`Importing repository ${sources.length + 1}...`);
+      source = await post('/api/sources/git', {url: value});
+    }
+    sourceImports.set(input, {value, source});
+    sources.push(source);
+  }
+  return sources;
+}
+function showProject(data, replaceInputs = true) {
+  project = data;
+  const projectUrl = new URL(location.href);
+  projectUrl.searchParams.set('project', data.project_id);
+  history.replaceState(null, '', projectUrl.pathname + projectUrl.search);
+  environmentCreated = environmentWasCreated(data.state, environmentCreated);
+  agent = data.agent || agent;
+  const busy = ['analyzing', 'planning', 'provisioning'].includes(data.state);
+  const blocked = setupIsBlocked(data);
+  const status = projectStatus(data);
+  if (status) message(status.text, status.error, status.detail);
+  else message('');
+  element('analysis-progress').hidden = true;
+  element('analysis-progress').textContent = '';
+  const findings = displayedFindings(data);
+  element('findings-json').value = findings ? JSON.stringify(findings, null, 2) : '';
+  if (replaceInputs) {
+    element('inputs-json').value = data.inputs ? JSON.stringify(data.inputs, null, 2) : '';
+    inputsDirty = false;
+    element('input-errors').hidden = true;
+    element('input-errors').replaceChildren();
+  }
+  element('inputs-json').disabled = !requiredInputsAvailable(data) || busy || environmentCreated;
+  element('save-inputs').disabled = !requiredInputsAvailable(data) || busy || environmentCreated;
+  updateSourceControls();
+  element('generate-plan').textContent = blocked ? 'Resolve simulator setup' : 'Generate setup plan';
+  element('generate-plan').disabled = busy || inputsDirty || environmentCreated || !canRequestSetup(data);
+  element('approve-plan').checked = false;
+  element('approve-plan').disabled = blocked || !runtimeInputsComplete(data) || !data.plan || busy || inputsDirty || environmentCreated;
+  element('provision-project').disabled = true;
+  element('delete-environment').hidden = !['environment_stopped', 'setup_failed'].includes(data.state);
+  const summary = element('plan-summary');
+  summary.replaceChildren();
+  if (data.plan) {
+    paragraph(summary, data.plan.summary || 'Generated environment plan');
+    paragraph(summary, `Reserved memory: ${data.plan.resources?.memory_mb} MiB | CPUs: ${data.plan.resources?.cpus}`);
+    for (const item of data.plan.components || []) {
+      const details = document.createElement('details');
+      const title = document.createElement('summary');
+      title.textContent = `${item.name}: ${item.image}${item.fidelity ? ' (' + item.fidelity + ')' : ''}`;
+      const content = document.createElement('pre');
+      content.textContent = JSON.stringify(item, null, 2);
+      details.append(title, content);
+      summary.appendChild(details);
+    }
+    for (const [path, text] of Object.entries(data.plan.generated_files || {})) {
+      const details = document.createElement('details');
+      const title = document.createElement('summary');
+      title.textContent = path;
+      const content = document.createElement('pre');
+      content.textContent = text;
+      details.append(title, content);
+      summary.appendChild(details);
+    }
+    for (const binding of data.plan.input_bindings || []) paragraph(summary, `${binding.component_id}.${binding.variable} -> ${binding.target}.${binding.environment_variable}`);
+    for (const item of data.plan.blocker_resolutions || []) paragraph(summary, `Setup decision ${item.blocker_index + 1}: ${item.resolution}`);
+    for (const limitation of data.plan.limitations || []) paragraph(summary, limitation, 'warning');
+  }
+}
+async function loadIdentity() {
+  const data = await request('/api/me');
+  signedIn = true;
+  element('identity').textContent = data.user;
+  agent = data.agent || {configured: false};
+  element('login-panel').hidden = true;
+  element('workspace').hidden = false;
+  element('logout').hidden = false;
+  if (data.janitor_error) message(`Cleanup monitor needs attention: ${data.janitor_error}`, true);
+  await refresh();
+  const projectId = new URLSearchParams(location.search).get('project');
+  if (projectId && !project) await action(async () => showProject(await request(`/api/projects/${encodeURIComponent(projectId)}`)));
+}
+element('login-form').addEventListener('submit', event => {
+  event.preventDefault();
+  action(async () => {
+    try { await post('/api/login', {token: element('login-token').value}); }
+    finally { element('login-token').value = ''; }
+    await loadIdentity();
+    if (!project) message('Signed in.');
+  });
+});
+element('logout').addEventListener('click', () => action(async () => {
+  await post('/api/logout', {});
+  signedIn = false;
+  project = null;
+  element('inputs-json').value = '';
+  location.reload();
+}));
+element('add-zip').addEventListener('click', () => addSourceRow('zip').focus());
+element('add-repo').addEventListener('click', () => addSourceRow('repo').focus());
+element('new-environment').addEventListener('click', () => {
+  if (project && !window.confirm('Start a fresh import? Any running environments will stay active.')) return;
+  const freshUrl = new URL(location.href);
+  freshUrl.searchParams.delete('project');
+  history.replaceState(null, '', freshUrl.pathname + freshUrl.search);
+  resetIntake();
+  message('');
+});
+element('source-form').addEventListener('submit', event => {
+  event.preventDefault();
+  action(async () => {
+    if (importing || environmentCreated) return;
+    if (project?.analysis && !window.confirm('Replace the current analysis?')) return;
+    importing = true;
+    updateSourceControls();
+    try {
+      agent = (await request('/api/me')).agent || {configured: false};
+      if (!agent.configured) throw new Error('Analysis is currently unavailable. Please contact your administrator.');
+      if (!project) {
+        const sources = await importSources();
+        const name = (sources[0].provenance.name || 'Repository environment').replace(/\s+/g, ' ').slice(0, 100);
+        showProject(await post('/api/projects', {name, source_ids: sources.map(source => source.source_id)}));
+      }
+      showProject(await post(`/api/projects/${project.project_id}/analyze`, {revision: project.revision}));
+    } finally {
+      importing = false;
+      updateSourceControls();
+    }
+  });
+});
+resetIntake();
+element('inputs-json').addEventListener('input', () => {
+  inputsDirty = true;
+  element('analyze-project').disabled = true;
+  element('generate-plan').disabled = true;
+  element('approve-plan').checked = false;
+  element('approve-plan').disabled = true;
+  element('provision-project').disabled = true;
+});
+element('save-inputs').addEventListener('click', () => action(async () => {
+  if (!project) throw new Error('Import and analyze your sources first.');
+  const saved = await post(`/api/projects/${project.project_id}/inputs`, {revision: project.revision, inputs_json: element('inputs-json').value});
+  showProject(saved);
+  message(setupIsBlocked(saved) ? 'Required inputs saved. Environment setup still has blockers.' :
+    'Inputs saved. Credentials are masked; their external permissions are not yet verified.');
+}));
+element('generate-plan').addEventListener('click', () => action(async () => {
+  if (!project || inputsDirty) throw new Error('Submit your current inputs first.');
+  showProject(await post(`/api/projects/${project.project_id}/plan`, {revision: project.revision}));
+}));
+element('approve-plan').addEventListener('change', () => {
+  element('provision-project').disabled = !project?.plan || !runtimeInputsComplete(project) || setupIsBlocked(project) || inputsDirty || environmentCreated || !element('approve-plan').checked;
+});
+element('provision-project').addEventListener('click', () => action(async () => {
+  if (!project?.plan || !runtimeInputsComplete(project) || setupIsBlocked(project) || !element('approve-plan').checked || inputsDirty || environmentCreated) throw new Error('Supply required runtime versions and resolve blockers, then approve the current setup.');
+  element('provision-project').disabled = true;
+  const result = await post(`/api/projects/${project.project_id}/provision`, {revision: project.revision,
+    approval: project.plan.approval});
+  showProject(result);
+  await refresh();
+}));
+element('delete-environment').addEventListener('click', () => action(async () => {
+  if (!project || !['environment_stopped', 'setup_failed'].includes(project.state)) throw new Error('Stop the environment before deleting it.');
+  if (!window.confirm('Delete this stopped environment? Temporary containers are already removed. The environment record will be deleted.')) return;
+  await post(`/api/projects/${project.project_id}/delete`, {});
+  const freshUrl = new URL(location.href);
+  freshUrl.searchParams.delete('project');
+  history.replaceState(null, '', freshUrl.pathname + freshUrl.search);
+  resetIntake();
+  message('Stopped environment deleted.');
+  await refresh();
+}));
+async function refreshProject() {
+  if (!project || projectRefreshing || inputsDirty || !['analyzing', 'planning', 'provisioning'].includes(project.state)) return;
+  projectRefreshing = true;
+  const identity = project.project_id;
+  try {
+    const updated = await request(`/api/projects/${identity}`);
+    if (project?.project_id === identity && !inputsDirty) {
+      showProject(updated);
+    }
+  } finally { projectRefreshing = false; }
+}
+function paragraph(parent, text, className = '') {
+  const node = document.createElement('p');
+  node.textContent = text;
+  node.className = className;
+  parent.appendChild(node);
+}
+function button(parent, text, handler) {
+  const node = document.createElement('button');
+  node.textContent = text;
+  node.addEventListener('click', () => action(handler));
+  parent.appendChild(node);
+}
+async function showEvidence(id) {
+  selectedSession = id;
+  element('evidence-panel').hidden = false;
+  element('evidence-session').textContent = `Session ${id}`;
+  const [evidence, logs] = await Promise.all([request(`/api/sessions/${id}/evidence`), request(`/api/sessions/${id}/logs`)]);
+  element('evidence-list').textContent = JSON.stringify(evidence, null, 2);
+  element('logs').textContent = logs.map(log => `${log.name}${log.excerpt ? ' (tail excerpt)' : ''}\n${log.text}`).join('\n\n') || 'No logs collected yet.';
+}
+async function refresh() {
+  if (!signedIn || refreshing) return;
+  refreshing = true;
+  try {
+    const sessions = await request('/api/sessions');
+    sessions.sort((left, right) => (left.created_at || 0) - (right.created_at || 0) || left.session_id.localeCompare(right.session_id));
+    const revision = JSON.stringify(sessions.map(({heartbeat_at, ...session}) => session));
+    if (revision === sessionRevision) return;
+    sessionRevision = revision;
+    const container = element('sessions');
+    container.replaceChildren();
+    if (!sessions.length) paragraph(container, 'No sessions yet. Import and review a project to begin.');
+    for (const session of sessions.reverse()) {
+      const card = document.createElement('article');
+      card.className = 'session';
+      const title = document.createElement('h3');
+      title.textContent = session.name;
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = session.state;
+      title.appendChild(document.createTextNode(' '));
+      title.appendChild(badge);
+      card.appendChild(title);
+      paragraph(card, session.session_id);
+      paragraph(card, session.detail);
+      if (session.expires_at) paragraph(card, `Expires: ${new Date(session.expires_at * 1000).toLocaleString()}`);
+      for (const limitation of session.limitations || []) paragraph(card, `Limitation: ${limitation}`, 'warning');
+      for (const service of session.services || []) paragraph(card, `${service.name}: ${service.fidelity}`);
+      if (session.state === 'ready') {
+        session.endpoints.forEach((endpoint, index) => {
+          button(card, `Open ${endpoint.application} / ${endpoint.name}`, async () => {
+            const tab = window.open('about:blank', '_blank');
+            if (tab) tab.opener = null;
+            try {
+              const opened = await post(`/api/sessions/${session.session_id}/open`, {endpoint: index});
+              if (!tab) throw new Error('Allow popups for this portal to open the application.');
+              tab.location.href = opened.url;
+              message('Application opened on its separate authenticated origin. Perform your tests there.');
+            } catch (error) {
+              if (tab) tab.close();
+              throw error;
+            }
+          });
+        });
+      }
+      if (['preparing', 'starting', 'ready', 'stopping'].includes(session.state)) {
+        button(card, 'Stop environment', async () => {
+          await post(`/api/sessions/${session.session_id}/stop`, {});
+          message('Stop requested. Diagnostics and evidence are retained while temporary resources are removed.');
+          await refresh();
+        });
+      } else if (!['recovering'].includes(session.state)) {
+        button(card, 'Delete environment', async () => {
+          if (!window.confirm('Delete this stopped environment? This removes its record.')) return;
+          const removed = await post(`/api/sessions/${session.session_id}/delete`, {});
+          if (project && removed.project_id === project.project_id) {
+            const freshUrl = new URL(location.href);
+            freshUrl.searchParams.delete('project');
+            history.replaceState(null, '', freshUrl.pathname + freshUrl.search);
+            resetIntake();
+          }
+          message('Stopped environment deleted.');
+          await refresh();
+        });
+      }
+      if (session.supervisor_stale || session.state === 'cleanup_failure') {
+        button(card, 'Recover and clean up', async () => {
+          await post(`/api/sessions/${session.session_id}/recover`, {});
+          await refresh();
+        });
+      }
+      button(card, 'Evidence and logs', async () => { await showEvidence(session.session_id); });
+      const download = document.createElement('a');
+      download.className = 'download';
+      download.href = `/api/sessions/${session.session_id}/report`;
+      download.textContent = 'Download report';
+      card.appendChild(download);
+      container.appendChild(card);
+    }
+  } finally { refreshing = false; }
+}
+element('refresh').addEventListener('click', () => action(refresh));
+element('evidence-form').addEventListener('submit', event => {
+  event.preventDefault();
+  action(async () => {
+    if (!selectedSession) throw new Error('Select a session first.');
+    const data = {title: element('evidence-title').value, steps: element('evidence-steps').value,
+      expected: element('evidence-expected').value, actual: element('evidence-actual').value, outcome: element('evidence-outcome').value};
+    const file = element('evidence-file').files[0];
+    if (file) {
+      const uploaded = await request(`/api/sessions/${selectedSession}/attachment`, {method: 'POST',
+        headers: {'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(file.name)}, body: file});
+      data.attachment = uploaded.attachment;
+    }
+    await post(`/api/sessions/${selectedSession}/evidence`, data);
+    element('evidence-form').reset();
+    await showEvidence(selectedSession);
+    message('Your test evidence was saved.');
+  });
+});
+loadIdentity().catch(error => { message(error.message); });
+setInterval(() => { if (signedIn) { action(refresh); action(refreshProject); } }, 5000);

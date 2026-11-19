@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "manual-web-example",
+  "applications": [
+    {
+      "name": "web",
+      "application_dir": ".",
+      "runtimes": { "python": "3.12" },
+      "image": "python:3.12-slim",
+      "start": ["python", "-u", "app.py"],
+      "readiness": [
+        {
+          "argv": ["python", "-c", "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:8080/health', timeout=2).status == 200"],
+          "timeout": 30
+        }
+      ],
+      "ports": [{ "name": "web", "container_port": 8080, "protocol": "http" }],
+      "memory_mb": 256,
+      "cpus": 0.5,
+      "install_network": false
+    }
+  ],
+  "services": [],
+  "protected": ["app.py", "profile.json"],
+  "review": {
+    "dependencies_confirmed": true,
+    "data_confirmed": true,
+    "limitations": ["This demonstration uses an embedded SQLite database, not an external production database."]
+  },
+  "limits": { "timeout": 300, "log_limit_mb": 16 }
+}

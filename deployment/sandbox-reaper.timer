@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic manual sandbox cleanup independent of the portal
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+Unit=sandbox-reaper.service
+
+[Install]
+WantedBy=timers.target
