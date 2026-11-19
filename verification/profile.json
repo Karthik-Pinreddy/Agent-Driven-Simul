@@ -1,0 +1,27 @@
+{
+  "schema_version": 2,
+  "name": "manual-pricing-example",
+  "application_dir": ".",
+  "runtimes": { "python": "3.12" },
+  "image": "simulator-runtime:local",
+  "install": [],
+  "build": [],
+  "services": [],
+  "start": ["python", "-u", "service.py"],
+  "readiness": [
+    { "argv": ["python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"], "timeout": 20 }
+  ],
+  "endpoints": [
+    { "name": "pricing-api", "container_port": 8000, "host_port": 0, "protocol": "http" }
+  ],
+  "seed": [],
+  "environment": {},
+  "protected": ["service.py", "profile.json"],
+  "limits": { "memory_mb": 512, "cpus": 1, "timeout": 300, "log_limit_mb": 16, "session_seconds": 3600 },
+  "limitations": [
+    "A small local manual-testing example, not a production-equivalent environment.",
+    "Observations are temporary in-memory data and reset with the environment.",
+    "The existing pricing implementation is intentionally unchanged; a human can inspect its rounding behavior."
+  ],
+  "install_network": false
+}
