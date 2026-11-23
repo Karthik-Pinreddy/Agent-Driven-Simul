@@ -15,13 +15,13 @@ py -3.13 -B -m platform serve --memory-mb 12288 --cpus 6
 1. Sign in with a portal token created by `py -3.13 -B -m platform create-user --name <name>`.
 2. Add one or more ZIP files, repository links, or both. Click **Analyze sources**. This imports the selection and starts the model. Loading `.env` does not start analysis.
 3. Read **JSON 1**. It is read-only. It shows components, entrypoints, dependencies, evidence, and which settings the platform or the team owns.
-4. Fill **JSON 2** only where a value is `null`, then click **Submit inputs**. Do not rename keys. `null` means unanswered. `{"$secret":"configured"}` means a saved secret should be kept. Runtime versions that the source does not state are under `setup.runtime_versions`. They are not application environment variables.
+4. Fill **JSON 2** only where a value is `null`, then click **Submit inputs**. Do not rename keys. `null` means unanswered. `{"$secret":"configured"}` means a saved secret should be kept. Runtime versions that the source does not state are under `setup.runtime_versions`. They are not application environment variables. Each external HTTP service the sandbox cannot emulate is listed under `setup.external_services` with a mode: `mock` (default, WireMock stand-in, nothing to fill), `record` (WireMock forwards to the `upstream` URL you enter and saves the exchange; fill the real credentials), or `real` (fill the real endpoint and credentials). Changing a mode re-shapes the question list; submit again to fill any new fields.
 5. Click **Generate setup plan**. If the findings are blocked, that button is **Resolve simulator setup**. Resolution rereads only the unresolved parts and keeps compatible saved answers. New required answers pause planning.
 6. Read the summary, commands, services, and limitations. Tick **I approve the generated setup and its limitations**.
 7. Click **Create environment**. The platform builds only that approved plan. It does not invent a start command, package list, or service.
-8. Open the application from its separate address. Use it manually and record what you observed. Click **Stop environment** when finished.
+8. Open the application from its separate address. Use it manually. Open **Root-cause tools** on the session card for live logs, a bounded command runner, emulator queries, the mock request journal, and state snapshots. Record what you observed. Click **Stop environment** when finished.
 
-If creation fails, the log stays with the session. The agent is not automatically given that log to rewrite the plan. Review the log, then use **Resolve simulator setup** or **Generate setup plan** again if a new plan is needed.
+If creation fails, the log stays with the session. Review it, then either use **Ask the agent to revise the plan from the failure log** (the agent must address the retained log; you approve the new plan before anything runs), or use **Resolve simulator setup** / **Generate setup plan** again.
 
 **New environment** clears the intake view. It does not stop an environment that is already running. There is no saved-project picker. A `?project=` URL reopens that owned setup after refresh.
 

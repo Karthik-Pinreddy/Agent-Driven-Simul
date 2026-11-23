@@ -24,8 +24,20 @@ def excluded(path: str) -> bool:
             or pure.suffix.lower() in {".pem", ".key", ".pfx", ".p12"})
 
 
+def _is_link(path: Path) -> bool:
+    """Symlink or Windows junction. Path.is_junction only exists on Python 3.12+."""
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction"):
+        return path.is_junction()
+    try:
+        return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except (AttributeError, OSError):
+        return False
+
+
 def source_files(root: Path) -> dict[str, bytes]:
-    if root.is_symlink() or root.is_junction() or not root.is_dir():
+    if _is_link(root) or not root.is_dir():
         raise ProfileError("Source must be a regular local directory, not a link.")
     root = root.resolve()
     files: dict[str, bytes] = {}
@@ -37,7 +49,7 @@ def source_files(root: Path) -> dict[str, bytes]:
             relative = candidate.relative_to(root).as_posix()
             if excluded(relative):
                 continue
-            if candidate.is_symlink() or candidate.is_junction():
+            if _is_link(candidate):
                 raise ProfileError(f"Source links are not supported: {relative}")
             if candidate.is_dir():
                 continue

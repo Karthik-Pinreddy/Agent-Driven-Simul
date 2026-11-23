@@ -101,13 +101,14 @@ class EnvironmentTests(unittest.TestCase):
         self.environment.published["app"] = ("gateway", {8080: 8080})
         with self.assertRaises(ExecutionFailure):
             self.environment.application(self.app, "image", "none", publish=True)
-        for host in ("127.0.0.1", "0.0.0.0"):
-            with self.subTest(host=host), patch.object(self.environment, "run", return_value=ExecResult(
-                0, json.dumps({"8080/tcp": [{"HostIp": host, "HostPort": "49152"}]}),
+        for host_port in ("8080", "49152"):
+            with self.subTest(host_port=host_port), patch.object(self.environment, "run", return_value=ExecResult(
+                0, json.dumps({"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": host_port}]}),
             )):
-                if host == "127.0.0.1":
-                    self.assertEqual(self.environment.endpoints("app", self.app)[0]["url"], "http://127.0.0.1:49152")
+                if host_port == "8080":
+                    self.assertEqual(self.environment.endpoints("app", self.app)[0]["url"], "http://127.0.0.1:8080")
                 else:
+                    # The gateway must publish the application's own port; a remapped port is not an approved endpoint.
                     with self.assertRaises(ExecutionFailure):
                         self.environment.endpoints("app", self.app)
 
@@ -156,6 +157,7 @@ class EnvironmentTests(unittest.TestCase):
              patch.object(self.environment, "application", return_value="application") as application, \
              patch.object(self.environment, "run", return_value=ExecResult(0, "")), \
              patch.object(self.environment, "execute"), patch.object(self.environment, "fingerprint", return_value="hash"), \
+             patch.object(self.environment, "_resolve_start"), patch.object(self.environment, "_warm_start"), \
              patch.object(self.environment, "assert_integrity"), patch.object(self.environment, "remove_containers"), \
              patch.object(self.environment, "remove_network"):
             self.environment.prepare({"app.py": b"pass\n"}, ["app.py"])
@@ -173,6 +175,98 @@ class EnvironmentTests(unittest.TestCase):
         with patch.object(self.environment, "start", return_value="application") as start:
             self.environment.application(self.app, "image", "private-network", publish=True)
         self.assertNotIn("ports", start.call_args.kwargs)
+
+    def test_dockerfile_build_runs_on_the_proxied_network_with_the_classic_builder(self) -> None:
+        data = manual_profile()
+        application = data["applications"][0]
+        del application["image"]
+        del application["start"]
+        application["build_image"] = {"dockerfile": "docker/Dockerfile", "context": ".", "args": {"APP_ENV": "sandbox"}}
+        application["install_network"] = True
+        self.environment.profile = ProjectProfile.parse(data)
+        self.environment.runtime_proxy_environment = {"HTTPS_PROXY": "http://egress-proxy:3128"}
+        files = {"docker/Dockerfile": b"FROM alpine:3.20\n", "app.py": b"pass\n", ".env.example": b"X=1\n"}
+        with patch.object(self.environment, "run", return_value=ExecResult(0, "")) as run, \
+             patch.object(self.environment, "resolve_image", return_value="sha256:" + "2" * 64) as resolve:
+            identity = self.environment._build_image(self.environment.profile.applications[0], files, "private-preparation")
+        self.assertEqual(identity, "sha256:" + "2" * 64)
+        arguments, kwargs = run.call_args.args[0], run.call_args.kwargs
+        self.assertEqual(arguments[0], "build")
+        self.assertEqual(arguments[arguments.index("--network") + 1], "private-preparation")
+        self.assertIn("--build-arg", arguments)
+        self.assertIn("HTTPS_PROXY=http://egress-proxy:3128", arguments)
+        self.assertIn("APP_ENV=sandbox", arguments)
+        self.assertIn("--memory", arguments)
+        self.assertEqual(kwargs["env"], {"DOCKER_BUILDKIT": "0"})
+        tag = arguments[arguments.index("--tag") + 1]
+        self.assertTrue(tag.startswith("sandbox-runner-") and tag.endswith("-web-built:local"))
+        self.assertIn(tag, self.environment.images)
+        resolve.assert_called_once_with(tag)
+        self.assertFalse(list(self.environment.directory.glob("build-*")), "the build context is removed after the build")
+        with self.assertRaises(ExecutionFailure):
+            self.environment._build_image(self.environment.profile.applications[0], {"app.py": b""}, "private-preparation")
+        with self.assertRaises(ExecutionFailure):
+            self.environment._build_image(self.environment.profile.applications[0], files, "none")
+
+    def test_dockerfile_start_uses_the_image_command_and_working_directory(self) -> None:
+        data = manual_profile()
+        application = data["applications"][0]
+        del application["image"]
+        del application["start"]
+        application["build_image"] = {"dockerfile": "Dockerfile", "context": "."}
+        application["install_network"] = True
+        application["readiness"] = [{"probe": "http", "port": 8080, "path": "/health"}]
+        self.environment.profile = ProjectProfile.parse(data)
+        app = self.environment.profile.applications[0]
+        config = {"Entrypoint": ["python"], "Cmd": ["serve.py"], "WorkingDir": "/app", "Env": ["PORT=5000"]}
+        with patch.object(self.environment, "run", return_value=ExecResult(0, json.dumps(config))):
+            self.environment._resolve_start("container", app, "sha256:" + "3" * 64)
+        launch = self.environment.launches["web"]
+        self.assertEqual(launch["argv"], ("python", "serve.py"))
+        self.assertEqual(launch["workdir"], "/app")
+        self.assertEqual(launch["env"], {"PORT": "8080"})
+        self.assertEqual(self.environment._start_workdir("container", app), "/app")
+        self.assertIn("exec python serve.py", self.environment._start_script(app))
+
+    def test_http_readiness_sends_a_get_from_the_probe_container_and_checks_the_status(self) -> None:
+        self.environment.probe_container = "proxy"
+        self.environment.containers.add("application")
+        probe = Command.parse({"probe": "http", "port": 8080, "path": "/health", "status": [200], "timeout": 5})
+        answers = iter([ExecResult(0, "HTTP/1.1 503 Service Unavailable\n"), ExecResult(0, "HTTP/1.1 200 OK\n")])
+        with patch.object(self.environment, "_probe_host", return_value="application"), \
+             patch.object(self.environment, "_is_running", return_value=True), \
+             patch.object(self.environment, "run", side_effect=lambda *args, **kwargs: next(answers)) as run:
+            self.environment.wait_ready("application", probe, "web-ready")
+        script = run.call_args.args[0][-1]
+        self.assertIn("/dev/tcp/application/8080", script)
+        self.assertIn("GET /health HTTP/1.1", script)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(DockerEnvironment._http_status("HTTP/1.0 301 Moved\r\n"), 301)
+        self.assertIsNone(DockerEnvironment._http_status("garbage"))
+        self.assertIn("%%", DockerEnvironment._http_probe_script("h", 1, "/a%b"))
+
+    def test_configuration_overlays_are_written_into_the_container_copy_only(self) -> None:
+        data = manual_profile()
+        data["config_overlays"] = [
+            {"target": "web", "path": "repositories/aa/appsettings.json", "key": "ConnectionStrings:Main", "value": "Server=db;", "sensitive": True},
+            {"target": "web", "path": "repositories/aa/app.properties", "key": "service.url", "value": "http://svc:1"},
+        ]
+        self.environment.profile = ProjectProfile.parse(data)
+        self.environment.overlay_paths = {item.path for item in self.environment.profile.overlays}
+        original = b'{\n  "Logging": {"Level": "Info"},\n  "ConnectionStrings": {"Main": "placeholder"}\n}\n'
+        self.environment.source_files = {"repositories/aa/appsettings.json": original, "repositories/aa/app.properties": b"service.url=old\nother=1\n"}
+        with patch.object(self.environment, "run", return_value=ExecResult(0, "")) as run:
+            self.environment._write_overlays("container", self.environment.profile.applications[0])
+        archive = tarfile.open(fileobj=io.BytesIO(run.call_args.kwargs["content"]))
+        rendered = json.loads(archive.extractfile("source/repositories/aa/appsettings.json").read())
+        self.assertEqual(rendered["ConnectionStrings"]["Main"], "Server=db;")
+        self.assertEqual(rendered["Logging"]["Level"], "Info")
+        self.assertEqual(archive.extractfile("source/repositories/aa/app.properties").read(), b"service.url=http://svc:1\nother=1\n")
+        self.assertEqual(self.environment.source_files["repositories/aa/appsettings.json"], original, "the snapshot is unchanged")
+        with patch.object(self.environment, "run", return_value=ExecResult(0, "")) as run:
+            self.environment.fingerprint("container", ["repositories/aa/appsettings.json", "repositories/aa/app.py"])
+        self.assertNotIn("repositories/aa/appsettings.json", run.call_args.args[0])
+        self.assertIn("repositories/aa/app.py", run.call_args.args[0])
 
     def test_gateway_publishes_the_application_port(self) -> None:
         stack = RunningStack("private-network", {"web": "application"}, {"application"})

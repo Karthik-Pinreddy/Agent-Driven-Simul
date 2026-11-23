@@ -10,9 +10,9 @@ The product is generic. It is not a special setup for one uploaded application. 
 
 ## 1. What this system is
 
-Project Sandbox prepares a temporary Linux Docker environment so a person can use and test an uploaded application.
+Project Sandbox prepares a temporary Linux Docker environment so a person can use, test, and root-cause an uploaded application offline.
 
-An operator starts a local portal. A signed-in user imports one or more ZIP files and/or read-only Git links. A setup agent reads that source and writes findings. The team fills only the values the sandbox cannot supply. The agent then writes a setup plan. After a person approves that plan, the platform provisions it. The person opens the running application, records observations, and stops the environment.
+An operator starts a local portal. A signed-in user imports one or more ZIP files and/or read-only Git links. A setup agent reads that source and writes findings. Services the sandbox can emulate (databases, caches, queues, storage) run as local containers. External HTTP services the sandbox cannot emulate are **mocked by default** with WireMock stand-ins; the team can switch any of them to **record** (forward to the real service and capture the exchange) or **real** (supply the real endpoint and credentials). The team fills only the values the sandbox cannot supply. The agent then writes a setup plan. After a person approves that plan, the platform provisions it. The person opens the running application, uses the root-cause tools (live logs, commands, emulator queries, mock request journal, state snapshots), records observations, and stops the environment.
 
 Setup completion means the approved provisioning steps succeeded. It does not mean the application is correct, production-equivalent, or fully exercised.
 
@@ -20,11 +20,11 @@ The system does not:
 
 - Run application workflows, automated tests, or automatic code fixes.
 - Treat a process that stays up as proof that an external service worked.
-- Silently replace a missing service with a mock.
+- Present a mock as the real service. Every mocked dependency is listed as a limitation on the plan.
 - Reuse credentials found in the uploaded source.
 - Create cloud resources, tenants, client IDs, or tokens.
 - Guess a runtime version when the source does not state one.
-- Build arbitrary Dockerfiles. If the plan needs a generated image build, that requirement is a blocker.
+- Build a Dockerfile that is not in the upload. Builds use only the project's own Dockerfile, inside the proxied preparation network.
 
 ## 2. Roles
 
@@ -44,7 +44,7 @@ flowchart TD
     B --> C["Import ZIP files and/or repository links"]
     C --> D["Analyze sources"]
     D --> E["JSON 1: read-only findings"]
-    D --> F["JSON 2: required team values and unknown runtime versions"]
+    D --> F["JSON 2: external-service modes (mock / record / real), team values, unknown runtime versions"]
     F --> G["Submit inputs"]
     E --> H{"Blocked or unresolved service?"}
     H -->|Yes| I["Resolve simulator setup"]
@@ -53,8 +53,8 @@ flowchart TD
     I --> J
     J --> K["Review summary and limitations"]
     K --> L["Approve and create environment"]
-    L --> M["Human uses the application and records evidence"]
-    L -->|Provisioning fails| N["Failure and logs are retained. Do not invent a new command."]
+    L --> M["Human uses the application, root-cause tools, and records evidence"]
+    L -->|Provisioning fails| N["Failure and logs are retained. Optional: agent revises the plan; human approves again."]
     M --> O["Stop environment"]
 ```
 
@@ -64,7 +64,7 @@ The portal does not wait for a full execution plan before showing findings. JSON
 
 Run the controller on the host. Application containers run on a Linux Docker engine.
 
-- Python 3.12 or newer. On the current Windows machine use `py -3.13`. Bare `python` may select an older installation.
+- Python 3.11 or newer. On a Windows machine with several installations use the launcher, for example `py -3.13` or `py -3.11`. Bare `python` may select an older installation. The commands below use `py -3.13`; substitute your interpreter.
 - The pinned controller dependencies in [requirements.txt](requirements.txt).
 - A running Linux Docker Engine 28 or newer. `docker version` must show a Linux server, not only a Docker CLI.
 - Git, for repository intake.
@@ -179,16 +179,17 @@ There is no saved-project picker. A `?project=PROJECT_ID` URL reopens that owned
 
 JSON 1 is the analysis. JSON 2 is the question list. They are project-specific. Do not add a fixed set of endpoint or key fields.
 
-JSON 2 asks for two kinds of information:
+JSON 2 asks for three kinds of information:
 
-- A service the sandbox cannot simulate, using the exact name the program reads from the environment or from a secret map.
+- A service the sandbox cannot simulate **and the team chose to use for real**, using the exact name the program reads from the environment or from a secret map.
 - A runtime version that is not explicitly established in the source. Those answers go in `setup.runtime_versions`. They are setup metadata. They are not injected as application environment variables.
+- The mode for each external service, in `setup.external_services`: `mock` (default), `record`, or `real`. See section 9a.
 
 A value is a question only when all of these are true:
 
 - The running program reads that exact name. A dictionary key passed indirectly, a commented-out read, a test file, or a JSON field such as `data.get("base_url")` is not a question.
 - The source does not already provide a usable value. An empty string is not a usable default.
-- The sandbox cannot simulate that service. Redis, Cosmos DB, and the other registered emulators stay platform-owned. The team is not asked for their local addresses or generated keys.
+- The sandbox does not own the value. Redis, Cosmos DB, and the other registered emulators stay platform-owned, and so do the endpoint and key of a **mocked** external service. The team is not asked for their local addresses or generated keys.
 - The setting is required. A process that remains running does not make an external input optional.
 
 `null` in JSON 2 means unanswered. It is not a known URL or key. Required empty values are rejected. Supplied credentials are marked `supplied_unverified`. Accepting the format does not prove the external service accepted the credential.
@@ -217,12 +218,22 @@ Example shape. Identifiers and names always come from the current analysis:
           "python": null
         }
       }
+    ],
+    "external_services": [
+      {
+        "repository_id": "<repository-id>",
+        "component_id": "<component-id>",
+        "dependency": "Azure OpenAI",
+        "mode": "mock"
+      }
     ]
   }
 }
 ```
 
 If the source already states Python 3.11, the platform keeps 3.11 and does not ask. If it does not state a version, the team must supply one. The planner must not try a nearby version.
+
+Switching an external service from `mock` to `real` adds its settings to `components[].values` on the next load; fill them and submit again. Switching to `record` requires an `upstream` URL in the same entry (the real service WireMock forwards to) plus the real credential settings. Changing a mode invalidates the cached plan and its approval.
 
 ## 9. Services the sandbox can simulate
 
@@ -265,9 +276,23 @@ An emulator is attached only when source evidence shows that the program uses th
 | `wiremock` | WireMock | `wiremock/wiremock:3.9.1` | 8080 | HTTP stub only. |
 | `mockserver` | MockServer | `mockserver/mockserver:5.15.0` | 1080 | HTTP stub only. |
 
-Azure Data Lake, Azure AI Search, Azure OpenAI, and other external HTTP APIs are not in this register. `DefaultAzureCredential` is also not simulated. The container has no managed identity, Azure CLI login, or interactive browser login. The platform must not invent a tenant, client ID, or token. Those values can be requested only when the program reads them and the team has real values to enter. Supplying them still does not create a local Data Lake.
+Azure Data Lake, Azure AI Search, Azure OpenAI, and other external HTTP APIs are not in this register; they are handled by the mock policy below. `DefaultAzureCredential` is not simulated. The container has no managed identity, Azure CLI login, or interactive browser login. The platform must not invent a tenant, client ID, or token. An application that can only authenticate through `DefaultAzureCredential` needs a key-based path, or the `real` mode with a credential the code reads from a setting.
 
 The platform owns emulator endpoints and generated local credentials. A team question for a simulated service is a defect in the question list, not a request the team should answer.
+
+## 9a. External HTTP services: mock, record, or real
+
+Every external dependency the register cannot emulate gets a mode in JSON 2 `setup.external_services`:
+
+| Mode | What runs | What the team supplies | Use it for |
+| --- | --- | --- | --- |
+| `mock` (default) | A WireMock container per dependency, seeded with a response pack and any planner routes. The endpoint setting points at it; the key setting is a generated placeholder. | Nothing. | Offline reproduction; isolating the application from the provider. |
+| `record` | The same WireMock container forwarding every call to the real service through the egress proxy and saving each exchange as a mapping. | The real `upstream` URL and the real credential settings. | Capturing real provider behaviour once, then replaying it. |
+| `real` | No container. The application calls the provider directly through the egress proxy. | Endpoint, key, API version, deployment, as the code reads them. | When the incident depends on live provider behaviour. |
+
+Built-in response packs: Azure OpenAI, OpenAI, Anthropic, Azure AI Search, Azure Key Vault, Azure App Configuration, Microsoft Graph, Azure Data Lake Storage Gen2 (DFS), Azure AI Content Safety, Azure AI Document Intelligence, and a generic JSON catch-all. The pack is chosen from the client library the component imports. For an API no pack knows, the planner adds `mock_routes` with the paths the source calls and the JSON shapes it parses; the catch-all answers anything else so an unexpected call shows up in the request journal instead of hanging.
+
+Recordings from a `record` session are exported to the session report under `recordings/<service>/`. Attach those JSON files to a later upload and the planner lists them in `mock_recordings`; they are replayed ahead of the pack. Every mocked or recorded dependency appears in the plan's limitations. A mock returns canned data; it does not reproduce the provider's behaviour, data, or authentication.
 
 ## 10. What happens during creation
 
@@ -275,17 +300,33 @@ After approval, the runner:
 
 1. Checks Docker and creates an internal `manual` network plus an `egress` network.
 2. Starts the platform proxy. It allows public HTTP on port 80 and HTTPS CONNECT on port 443. It denies private, loopback, link-local, and metadata destinations, including `169.254.169.254`.
-3. Starts each approved emulator and waits for its readiness probe.
-4. Copies the imported source into the application container. Host source directories are not mounted.
-5. Runs the approved install commands. Install-time internet uses the same protected proxy. Runtime secrets are not injected during installation.
-6. Starts the application with `sleep infinity`, then executes the approved start command. The platform does not invent that command.
-7. Marks the environment prepared when the planned probes pass.
+3. Builds any application whose plan names the upload's own Dockerfile (`build_image`). The build runs with the classic builder on the proxied preparation network, with the application's memory and CPU limits, non-secret build args only, and a job-labelled image that is removed at stop.
+4. Starts each approved emulator and mock, waits for its readiness probe, creates the named resources the source uses, and loads any `service_seeds` fixtures from the upload (SQL dumps, Mongo JSON, redis command files, and so on) with the emulator's own client.
+5. Copies the imported source into the application container. Host source directories are not mounted.
+6. Runs the approved install commands. Install-time internet uses the same protected proxy. Runtime secrets are not injected during installation.
+7. Writes configuration overlays: a required setting that the program reads only from an uploaded JSON, properties, `.env`, or flat YAML file is rendered into the container's copy of that file. The uploaded snapshot is unchanged and the overlaid file is excluded from the integrity check.
+8. Starts the application with `sleep infinity`, then executes the approved start command, or the Dockerfile's own command when the plan omits `start`. The platform does not invent that command.
+9. Marks the environment prepared when the planned probes pass. A probe is `http` (a GET to a declared path with expected status codes), `tcp`, or `process`.
 
 Container names start with `sandbox-runner-` and carry `sandbox-runner=1` and `sandbox-job=<session id>`.
 
-Readiness is a process or TCP probe. It is not a business-workflow test. A learner that starts and then skips a cycle because an external call failed can still be marked prepared.
+Readiness is an HTTP, TCP, or process probe. It is not a business-workflow test. A learner that starts and then skips a cycle because an external call failed can still be marked prepared.
 
-Generated files, when allowed, stay under `.sandbox/`. Uploaded repository files are not rewritten. Arbitrary Dockerfile builds are not supported.
+Generated files, when allowed, stay under `.sandbox/`. Uploaded repository files are not rewritten. Builds use only a Dockerfile that is in the upload.
+
+## 10a. Root-cause tools
+
+While an environment is `ready`, its owner can open **Root-cause tools** on the session card:
+
+- **Live logs** of any application, emulator, or mock container, followed with a cursor.
+- **Run command**: one bounded, non-interactive command inside a container (60 s, 256 KiB output). Every command is appended to `rca-actions.jsonl` in the session report.
+- **Query**: a preset inspector for the emulator (SQL for PostgreSQL/MySQL/SQL Server, `mongosh` expressions, `redis-cli`, `rabbitmqctl`, Elasticsearch paths, CQL, Cypher).
+- **Mock request journal**: what the application actually sent to each WireMock stand-in, with credential headers removed.
+- **Snapshot state**: dump an emulator (`pg_dumpall`, `mysqldump`, Mongo collections as a `mongosh` script, redis string keys) into `snapshots/` in the session report, so a later environment can load it through `service_seeds`.
+
+Output is redacted with the values the platform injected into that environment. These tools act only inside your own running environment; they do not change the approved plan.
+
+If environment creation fails, the project offers **Ask the agent to revise the plan from the failure log**. The retained failure detail and the last log tails are added to the planner's setup concerns; the agent must address them in its blocker resolutions, and the new plan still requires your approval before anything runs.
 
 ## 11. Networking and secrets
 
@@ -346,25 +387,32 @@ Shared-host examples are in [deployment](deployment): an nginx example, a portal
 | [platform/controller.py](platform/controller.py) | Project lifecycle: import, analysis, inputs, planning, provisioning, and stop. |
 | [platform/setup_agent.py](platform/setup_agent.py) and [platform/agent](platform/agent) | Model loop, tools, and instructions. |
 | [platform/stages](platform/stages) | Analysis and plan stages. |
-| [platform/setting_facts.py](platform/setting_facts.py) | Detects real environment and secret-map reads. |
+| [platform/setting_facts.py](platform/setting_facts.py) | Detects real environment, secret-map, and .NET configuration reads. |
 | [platform/source_evidence.py](platform/source_evidence.py) | Checks findings against source and ignores test paths. |
 | [platform/project_inputs.py](platform/project_inputs.py) | Decides which names JSON 2 asks for and validates submitted values. |
+| [platform/mock_policy.py](platform/mock_policy.py) and [platform/mocks.py](platform/mocks.py) | Mock/record/real decision per external service; WireMock packs, routes, recordings. |
 | [platform/emulators.py](platform/emulators.py) | Closed emulator register and assignment. |
-| [platform/environment.py](platform/environment.py) | Docker execution. |
+| [platform/stages/services/match.py](platform/stages/services/match.py) | Client-library and manifest markers for Python, Node, .NET, Java, and Go. |
+| [platform/config_overlay.py](platform/config_overlay.py) | Renders required file settings into the container copy of a configuration file. |
+| [platform/service_resources.py](platform/service_resources.py) | Named resources and fixture loaders for emulated services. |
+| [platform/environment.py](platform/environment.py) | Docker execution: builds, probes, overlays, seeds, recordings export. |
+| [platform/live.py](platform/live.py) | Root-cause tools on a running environment: logs, exec, inspectors, mock journal, snapshots. |
 | [platform/egress.py](platform/egress.py) | Platform proxy image and destination policy. |
 | [platform/sessions.py](platform/sessions.py) | Session state, stop, recovery, and reports. |
 | [platform/storage.py](platform/storage.py) and [platform/auth.py](platform/auth.py) | State, approval, and login tokens. |
 | [tests](tests) | Tests of this platform, not tests of an uploaded application. |
 
-Intake limits are 64 MiB and 10,000 files combined, and 8 MiB for one stored file. Analysis text reads are additionally bounded. Analysis currently supports up to 16 detected application components. These are host and contract limits, not a claim that five or six ZIP files is the maximum intake.
+Intake limits are 64 MiB and 10,000 files combined, and 8 MiB for one stored file. Analysis text reads are additionally bounded. Analysis and plans support up to 32 components and 32 services, 16 execution groups, 64 mock routes, and 32 seed files. These are host and contract limits, not a claim that five or six ZIP files is the maximum intake.
 
 ## 14. Current boundaries
 
 These are current limits of the running code.
 
 - A prepared environment is not an application test result.
-- If creation fails, the log is retained. The platform does not invent a different start command, package list, or service, and it does not automatically send that log back to the agent. Review the log, then use **Resolve simulator setup** or **Generate setup plan** again if a new plan is needed.
-- Generated Dockerfile builds, writing required file settings into a generated `.sandbox/` copy, HTTP business readiness checks, single sign-on, quotas, an audit log, and a managed secret vault are not implemented. See [PLAN.md](PLAN.md).
+- If creation fails, the log is retained. The platform does not invent a different start command, package list, or service on its own. You can ask the agent to revise the plan from the retained log; the revised plan still needs your approval. **Resolve simulator setup** and **Generate setup plan** remain available.
+- Nested YAML configuration keys cannot be overlaid without a YAML parser; use the framework's environment override. Single sign-on, quotas, an organisation-wide audit log, and a managed secret vault are not implemented (local DPAPI/owner-only key only). See [PLAN.md](PLAN.md).
+- A mocked provider returns canned placeholders. Reproduce provider-specific behaviour with `record` (once) or `real`. `DefaultAzureCredential`-only authentication has no local token source.
+- Root-cause commands run as the container's non-root user with the environment's limits; they are not a debugger attach and they cannot reach outside the environment network.
 - JSON 2 cannot see a setting whose name is only a dictionary key passed through `os.getenv(variable)`, or a read that the uploaded project has commented out. That is a source-evidence limit. Do not add the name by hand for one project.
 - Emulator connection strings must match the protocol the client uses. A Redis client expecting `redis://` must not be given an `http://` address. Verify injected non-secret bindings when a simulated client fails.
 - Platform-owned values must be real local values. An empty placeholder such as `""` is not an account name or filesystem name.
@@ -380,7 +428,9 @@ These are current limits of the running code.
 | Analysis says the model is unavailable | Check `.env` or the process environment. Restart the portal after changing process environment variables. File changes are read for the next analysis. |
 | Analysis fails after a correction | Read the progress and error text. Invalid findings are rejected. Retry analysis. Do not weaken validation for one upload. |
 | JSON 2 asks for a name the team cannot match | Confirm the program reads that exact environment or secret-map name. A JSON field or a test-only name should not be there. |
-| JSON 2 does not ask for a service the team expected | Confirm the running code reads the name. A commented-out read, an indirect `os.getenv(variable)`, or a service the register emulates will not be a team question. |
+| JSON 2 does not ask for a service the team expected | Confirm the running code reads the name. A commented-out read, an indirect `os.getenv(variable)`, a service the register emulates, or an external service left in `mock` mode will not be a team question. Switch the service to `real` in `setup.external_services` to be asked. |
+| The application gets placeholder answers from a provider | That dependency is mocked. Open the mock request journal to see the calls; switch the service to `record` or `real` for live behaviour. |
+| A Dockerfile build fails | Read the `*-image-build.log` in the session report. The build runs with the classic builder behind the egress proxy; registries and package indexes must be public. |
 | Environment is prepared but the application skips work | Read the application container log. A failed external call can leave the process running. |
 | Proxy returns 403 | The destination may be private, metadata, malformed, or otherwise denied. This is expected for instance metadata. |
 | Code change has no effect | Restart `platform serve`. A browser refresh keeps the old process. |

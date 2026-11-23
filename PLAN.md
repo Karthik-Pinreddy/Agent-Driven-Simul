@@ -1,18 +1,27 @@
 # Agent-driven environment preparation: implementation plan
 
-**Updated: 4 November 2026.**
+**Updated: 23 November 2026.**
 
-**Still to do (noted 4 November 2026, not in the code yet):**
+**Delivered on 23 November 2026 (see README sections 9a, 10, 10a):**
 
-- Building Dockerfiles inside the sandbox.
-- Writing required file settings into a generated `.sandbox/` copy.
-- Higher limits than 16 components and 8 services.
-- An HTTP readiness check.
-- A support card on each plan.
-- Enterprise hosting: single sign-on, quotas, an audit log, and a managed secret vault.
-- A live-model run against real project ZIPs, using the operator's model settings.
+- Dockerfile builds from the upload's own Dockerfile on the proxied preparation network; compose files are planner evidence.
+- Required file settings written into a runtime copy of the uploaded JSON / properties / .env / flat YAML file (`config_overlays`).
+- HTTP readiness probes alongside TCP and process probes.
+- External HTTP services mocked by default with WireMock packs and planner routes; per-dependency `mock` / `record` / `real` modes in JSON 2; recordings exported and replayable.
+- Fixture seeding into emulators (`service_seeds`) and emulator state snapshots for later seeding.
+- Client-library and manifest detection for Node, .NET, Java, and Go in addition to Python; .NET `IConfiguration` reads as configuration facts.
+- Root-cause tools on a running environment: live logs, bounded exec, emulator inspectors, mock request journal, snapshots, with an action trail in the report.
+- Failure-driven plan revision: the retained failure log becomes a planner setup concern; the revised plan requires fresh approval.
+- Limits raised to 32 components / 32 services / 16 execution groups. Python 3.11+ supported.
 
-**Status:** initial implementation is present. The portal now groups source snapshots into projects, exposes the two JSON views, validates and encrypts user inputs, and connects configurable model analysis and generated plans to the Docker runner. Live model analysis remains unverified until the operator supplies an approved model connection. The implementation is not certified for arbitrary project types.
+**Still to do (not in the code yet):**
+
+- A live-model run against real project ZIPs, using the operator's model settings. Nothing above is certified against a live model until that run happens.
+- Nested YAML configuration overlays (needs a YAML parser dependency decision).
+- A local token source for `DefaultAzureCredential`-only applications (declined for now: it requires relaxing the metadata-IP deny rule).
+- Enterprise hosting: single sign-on, quotas, an organisation-wide audit log, and a managed secret vault.
+
+**Status:** the portal groups source snapshots into projects, exposes the two JSON views, validates and encrypts user inputs, decides mock/record/real per external service, and connects configurable model analysis and generated plans to the Docker runner with builds, overlays, seeds, mocks, and root-cause tools. Live model analysis remains unverified until the operator supplies an approved model connection. The implementation is not certified for arbitrary project types.
 
 This plan follows the latest scope clarifications after the [meeting record](meeting-2026-10-29.md). Where the meeting discussed automatic end-to-end application verification, the later clarification takes precedence: prepare the environment and hand it over; people use and test the application.
 

@@ -222,15 +222,23 @@ class OptionalSettingTests(unittest.TestCase):
 
     def test_a_setting_without_a_default_still_names_only_the_affected_component(self):
         repository = "a" * 32
-        files = {repository: {"app.py": b"import os\nTOKEN = os.getenv('TOKEN')\n"}}
-        findings = _findings(repository, [_component(repository, "web", "OTHER", 1)])
-        findings["components"][0]["input_requirements"] = {}
+        files = {repository: {"app.py": b"import os\nTOKEN = os.getenv('TOKEN')\n", "worker.py": b"print('worker')\n"}}
+        web = _component(repository, "web", "OTHER", 1)
+        web["input_requirements"] = {
+            f"SET_{index}": {"type": "string", "required": True, "sensitive": False, "reason": "Listed.",
+                             "binding": "environment", "provided_by": "team", "dependency": None,
+                             "evidence": [{"path": "app.py", "line": 1}]}
+            for index in range(64)}
+        worker = _component(repository, "worker", "OTHER", 1, "worker.py")
+        worker["input_requirements"] = {}
+        findings = _findings(repository, [web, worker])
         evidence = SourceEvidence(files)
         with self.assertRaises(EvidenceError) as caught:
             evidence.verify_findings(findings)
         self.assertEqual(caught.exception.component_ids, {"web"})
         self.assertIn("TOKEN", str(caught.exception))
         self.assertIs(caught.exception.findings, findings)
+        self.assertEqual(worker["input_requirements"], {})
 
     def test_files_in_the_same_upload_belong_to_its_one_program(self):
         repository = "a" * 32
@@ -280,15 +288,17 @@ class ComponentReviewTests(unittest.TestCase):
 
     def test_the_model_can_correct_only_the_bad_component(self):
         calls = {"count": 0}
+        broken = _component(self.repository, "worker", "WORKER_TOKEN", 9, "worker.py")
 
         def create(**kwargs):
             calls["count"] += 1
             if calls["count"] == 1:
-                document = _findings(self.repository, [self.web, self.worker])
+                document = _findings(self.repository, [self.web, broken])
             else:
                 fixed = _component(self.repository, "worker", "WORKER_TOKEN", 2, "worker.py")
                 document = {"summary": "Service setup", "components": [fixed], "connections": [], "blockers": [], "limitations": []}
                 self.assertIn("worker", kwargs["messages"][-1]["content"])
+                self.assertNotIn("web", json.loads(kwargs["messages"][1]["content"])["review_components"])
             message = ChatCompletionMessage(role="assistant", tool_calls=[{
                 "id": f"call-{calls['count']}",
                 "type": "function",

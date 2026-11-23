@@ -123,25 +123,39 @@ class Command:
     directory: str = "."
     probe: str | None = None
     port: int | None = None
+    path: str = "/"
+    status: tuple[int, ...] = ()
 
     @classmethod
     def parse(cls, value: object) -> "Command":
-        data = _object(value, {"argv", "timeout", "directory", "probe", "port"}, "command")
+        data = _object(value, {"argv", "timeout", "directory", "probe", "port", "path", "status"}, "command")
         timeout = _number(data.get("timeout", 120), 1, 1800, "command timeout")
         if int(timeout) != timeout:
             raise ProfileError("command timeout must be an integer.")
         if "probe" in data:
-            if set(data) - {"probe", "port", "timeout"} or data["probe"] not in {"process", "tcp"}:
-                raise ProfileError("Readiness probes must be process or tcp without executable commands.")
+            if set(data) - {"probe", "port", "timeout", "path", "status"} or data["probe"] not in {"process", "tcp", "http"}:
+                raise ProfileError("Readiness probes must be process, tcp, or http without executable commands.")
             port = data.get("port")
-            if data["probe"] == "tcp" and (type(port) is not int or not 1 <= port <= 65535):
-                raise ProfileError("TCP readiness requires a port between 1 and 65535.")
+            if data["probe"] in {"tcp", "http"} and (type(port) is not int or not 1 <= port <= 65535):
+                raise ProfileError(f"{data['probe'].upper()} readiness requires a port between 1 and 65535.")
             if data["probe"] == "process" and "port" in data:
                 raise ProfileError("Process readiness does not accept a port.")
-            return cls((), int(timeout), probe=data["probe"], port=port)
-        if "port" in data:
-            raise ProfileError("A port is only valid for a TCP readiness probe.")
+            if data["probe"] != "http" and ({"path", "status"} & set(data)):
+                raise ProfileError("path and status are only valid for an HTTP readiness probe.")
+            path = data.get("path", "/")
+            if not isinstance(path, str) or not path.startswith("/") or len(path) > 1000 or any(char in path for char in " \0\r\n"):
+                raise ProfileError("HTTP readiness path must be an absolute request path.")
+            status = data.get("status", [])
+            if not isinstance(status, list) or len(status) > 16 or any(type(item) is not int or not 100 <= item <= 599 for item in status):
+                raise ProfileError("HTTP readiness status must list expected HTTP status codes.")
+            return cls((), int(timeout), probe=data["probe"], port=port, path=path, status=tuple(status))
+        if {"port", "path", "status"} & set(data):
+            raise ProfileError("port, path, and status are only valid for readiness probes.")
         return cls(_argv(data.get("argv")), int(timeout), relative_path(data.get("directory", ".")))
+
+    def accepts(self, code: int) -> bool:
+        """An HTTP probe passes when the application answered with an expected status, or any non-5xx by default."""
+        return code in self.status if self.status else 100 <= code < 500
 
 
 def _commands(value: object) -> tuple[Command, ...]:
@@ -221,6 +235,55 @@ class Port:
 
 
 @dataclass(frozen=True)
+class ImageBuild:
+    """Build the project's own Dockerfile inside the isolated preparation network."""
+    dockerfile: str
+    context: str = "."
+    target: str | None = None
+    args: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def parse(cls, value: object) -> "ImageBuild":
+        data = _object(value, {"dockerfile", "context", "target", "args"}, "build_image")
+        dockerfile = relative_path(data.get("dockerfile"), "build_image.dockerfile")
+        context = relative_path(data.get("context", "."), "build_image.context")
+        target = data.get("target")
+        if target is not None and (not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", target)):
+            raise ProfileError("build_image.target must be a Dockerfile stage name.")
+        args = data.get("args", {})
+        if not isinstance(args, dict) or len(args) > 32:
+            raise ProfileError("build_image.args must be an object with at most 32 non-secret build arguments.")
+        for key, item in args.items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or not isinstance(item, str) or "\0" in item or "\n" in item:
+                raise ProfileError("Invalid build argument.")
+            if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}:
+                raise ProfileError("The runner injects proxy build arguments; do not declare them.")
+        return cls(dockerfile, context, target, dict(args))
+
+
+@dataclass(frozen=True)
+class ConfigOverlay:
+    """A configuration-file value the platform writes into the running container, not into the uploaded snapshot."""
+    target: str
+    path: str
+    key: str
+    value: str
+    sensitive: bool = False
+
+    @classmethod
+    def parse(cls, value: object) -> "ConfigOverlay":
+        data = _object(value, {"target", "path", "key", "value", "sensitive"}, "config overlay")
+        key = _text(data.get("key"), "configuration key")
+        item = data.get("value")
+        if not isinstance(item, str) or "\0" in item:
+            raise ProfileError("A configuration overlay value must be a string.")
+        sensitive = data.get("sensitive", False)
+        if not isinstance(sensitive, bool):
+            raise ProfileError("sensitive must be true or false.")
+        return cls(_name(data.get("target")), relative_path(data.get("path"), "overlay path"), key, item, sensitive)
+
+
+@dataclass(frozen=True)
 class Application:
     name: str
     image: str
@@ -239,12 +302,13 @@ class Application:
     ports: tuple[Port, ...] = ()
     depends_on: tuple[str, ...] = ()
     runtime_environment: dict[str, str] = field(default_factory=dict)
+    build_image: ImageBuild | None = None
 
     @classmethod
     def parse(cls, value: object) -> "Application":
         data = _object(value, {"name", "image", "runtimes", "start", "readiness", "application_dir",
                                "install", "build", "seed", "environment", "user", "memory_mb", "cpus",
-                               "install_network", "ports", "depends_on", "runtime_environment"}, "application")
+                               "install_network", "ports", "depends_on", "runtime_environment", "build_image"}, "application")
         runtimes = data.get("runtimes")
         if not isinstance(runtimes, dict) or not runtimes:
             raise ProfileError("Declare each application's runtime/toolchain versions.")
@@ -264,9 +328,18 @@ class Application:
         network = data.get("install_network", False)
         if not isinstance(network, bool):
             raise ProfileError("install_network must be true or false.")
+        build_image = ImageBuild.parse(data["build_image"]) if data.get("build_image") is not None else None
+        if build_image is None and data.get("image") is None:
+            raise ProfileError("Every application needs an image with an explicit tag, or a build_image Dockerfile.")
+        if build_image is not None and data.get("image") is not None:
+            raise ProfileError("Declare either image or build_image for an application, not both.")
+        if build_image is None and data.get("start") is None:
+            raise ProfileError("Every application requires a start argument array unless its Dockerfile defines the start command.")
+        if build_image is not None and not network:
+            raise ProfileError("A Dockerfile build downloads packages; set install_network true for a build_image application.")
         return cls(
-            name=_name(data.get("name")), image=_image(data.get("image")), runtimes=dict(runtimes),
-            start=_argv(data.get("start")), readiness=readiness,
+            name=_name(data.get("name")), image=_image(data["image"]) if build_image is None else "", runtimes=dict(runtimes),
+            start=_argv(data["start"]) if data.get("start") is not None else (), readiness=readiness,
             application_dir=relative_path(data.get("application_dir", ".")),
             install=_commands(data.get("install", [])), build=_commands(data.get("build", [])),
             seed=_commands(data.get("seed", [])), environment=_environment(data.get("environment", {})),
@@ -275,6 +348,7 @@ class Application:
             cpus=_number(data.get("cpus", 1), 0.1, 16, "cpus"),
             install_network=network, ports=ports, depends_on=_dependencies(data.get("depends_on", [])),
             runtime_environment=_environment(data.get("runtime_environment", {})),
+            build_image=build_image,
         )
 
 
@@ -289,6 +363,9 @@ class ProjectProfile:
     timeout: int = 900
     log_limit_mb: int = 16
     runtime_network: RuntimeNetwork = field(default_factory=RuntimeNetwork)
+    overlays: tuple[ConfigOverlay, ...] = ()
+    mock_files: dict[str, dict[str, bytes]] = field(default_factory=dict)
+    seeds: tuple[dict, ...] = ()
 
     @property
     def digest(self) -> str:
@@ -310,6 +387,7 @@ class ProjectProfile:
         values = [value for item in (*self.applications, *self.services)
                   for environment in (item.environment, getattr(item, "runtime_environment", {}))
                   for value in environment.values()]
+        values.extend(item.value for item in self.overlays if item.sensitive)
         return [value for value in values if value]
 
     @property
@@ -319,7 +397,12 @@ class ProjectProfile:
             item["environment"] = {key: "[redacted]" for key in item.get("environment", {})}
             if "runtime_environment" in item:
                 item["runtime_environment"] = {key: "[redacted]" for key in item["runtime_environment"]}
+        for item in data.get("config_overlays", []):
+            item["value"] = "[redacted]"
         return data
+
+    def overlay_paths(self, application: str) -> list[str]:
+        return list(dict.fromkeys(item.path for item in self.overlays if item.target == application))
 
     @property
     def startup_order(self) -> tuple[str, ...]:
@@ -337,7 +420,7 @@ class ProjectProfile:
     @classmethod
     def parse(cls, value: object) -> "ProjectProfile":
         data = _object(value, {"schema_version", "name", "applications", "services", "protected",
-                               "limits", "review", "runtime_network", "service_resources"}, "manual environment profile")
+                               "limits", "review", "runtime_network", "service_resources", "config_overlays", "mock_mappings", "service_seeds"}, "manual environment profile")
         if type(data.get("schema_version")) is not int or data["schema_version"] != 3:
             raise ProfileError("Use schema_version 3 manual environment profiles. Legacy automated profiles are not supported.")
         name = _text(data.get("name"), "profile name")
@@ -348,7 +431,7 @@ class ProjectProfile:
             raise ProfileError("Declare one to thirty-two applications, including any workers.")
         applications = tuple(Application.parse(item) for item in apps_data)
         if not any(item.ports for item in applications) and any(
-                command.probe == "tcp" for item in applications for command in item.readiness):
+                command.probe in {"tcp", "http"} for item in applications for command in item.readiness):
             raise ProfileError("Declare at least one browser/API endpoint for the human tester.")
         review = _object(data.get("review"), {"dependencies_confirmed", "data_confirmed", "limitations"}, "review")
         if review.get("dependencies_confirmed") is not True or review.get("data_confirmed") is not True:
@@ -376,6 +459,47 @@ class ProjectProfile:
                 not isinstance(item, dict) or not {"service", "name", "label"} <= set(item) for item in resources):
             raise ProfileError("service_resources must list the named resources to create inside emulated services.")
         runtime_network = RuntimeNetwork.parse(data.get("runtime_network", {}))
+        overlays_data = data.get("config_overlays", [])
+        if not isinstance(overlays_data, list) or len(overlays_data) > 128:
+            raise ProfileError("config_overlays must be an array of at most 128 entries.")
+        overlays = tuple(ConfigOverlay.parse(item) for item in overlays_data)
+        application_names = {item.name for item in applications}
+        for overlay in overlays:
+            if overlay.target not in application_names:
+                raise ProfileError("A configuration overlay must target a planned application.")
+        mappings_data = data.get("mock_mappings", [])
+        if not isinstance(mappings_data, list) or len(mappings_data) > 64:
+            raise ProfileError("mock_mappings must be an array of at most 64 entries.")
+        mock_files: dict[str, dict[str, bytes]] = {}
+        service_names = {item.name: item for item in services}
+        for entry in mappings_data:
+            entry = _object(entry, {"service", "files"}, "mock mapping")
+            service = service_names.get(entry.get("service"))
+            if service is None or service.fidelity != "mocked":
+                raise ProfileError("Mock mappings must target a planned mocked service.")
+            files = entry.get("files")
+            if not isinstance(files, dict) or not files or len(files) > 16:
+                raise ProfileError("Mock mappings need 1-16 files.")
+            rendered = {}
+            for name, content in files.items():
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\.json", str(name)) or not isinstance(content, str) or len(content) > 512_000:
+                    raise ProfileError("Mock mapping files are small JSON documents with simple names.")
+                try:
+                    json.loads(content)
+                except ValueError:
+                    raise ProfileError("A mock mapping file is not valid JSON.") from None
+                rendered[name] = content.encode("utf-8")
+            mock_files[service.name] = rendered
+        seeds_data = data.get("service_seeds", [])
+        if not isinstance(seeds_data, list) or len(seeds_data) > 32:
+            raise ProfileError("service_seeds must be an array of at most 32 entries.")
+        seeds = []
+        for entry in seeds_data:
+            entry = _object(entry, {"service", "path", "target", "database", "collection"}, "service seed")
+            if entry.get("target") not in service_names or service_names[entry["target"]].fidelity != "emulated":
+                raise ProfileError("A service seed must target a planned emulated service.")
+            seeds.append({"service": _text(entry.get("service"), "seed service"), "path": relative_path(entry.get("path"), "seed path"),
+                          "target": entry["target"], "database": entry.get("database"), "collection": entry.get("collection")})
         if runtime_network.enabled:
             for component in components:
                 if component.name == "egress-proxy":
@@ -388,7 +512,7 @@ class ProjectProfile:
             limitations=limitations, data=json.loads(json.dumps(data)),
             timeout=int(_number(limits.get("timeout", 900), 10, 7200, "timeout")),
             log_limit_mb=int(_number(limits.get("log_limit_mb", 16), 1, 128, "log_limit_mb")),
-            runtime_network=runtime_network,
+            runtime_network=runtime_network, overlays=overlays, mock_files=mock_files, seeds=tuple(seeds),
         )
         profile.startup_order
         return profile

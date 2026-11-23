@@ -54,6 +54,7 @@
   <section>
     <h2>Environment setup</h2>
     <button id="generate-plan" disabled>Generate setup plan</button>
+    <button id="revise-plan" type="button" hidden>Ask the agent to revise the plan from the failure log</button>
     <div id="plan-summary"></div>
     <label class="inline"><input id="approve-plan" type="checkbox" disabled> I approve the generated setup and its limitations.</label>
     <button id="provision-project" disabled>Create environment</button>
@@ -62,6 +63,31 @@
   <section>
     <div class="section-title"><h2>Environments</h2><button id="refresh">Refresh environments</button></div>
     <div id="sessions"><p>No sessions yet.</p></div>
+  </section>
+  <section id="rca-panel" hidden>
+    <h2>Root-cause tools</h2>
+    <p id="rca-session"></p>
+    <p class="hint">These act inside your running environment only. Commands and snapshots are recorded in the session report. Secrets injected by the platform are redacted from output.</p>
+    <div class="columns">
+      <div>
+        <label>Container <select id="rca-container"></select></label>
+        <label class="inline"><input id="rca-follow" type="checkbox" checked> Follow logs</label>
+        <pre id="rca-logs" class="console" aria-live="polite"></pre>
+      </div>
+      <div>
+        <form id="rca-exec-form">
+          <label>Command (argument array as JSON, or plain words) <input id="rca-command" autocomplete="off" spellcheck="false" placeholder='["ls", "-la", "/work/source"]'></label>
+          <button type="submit">Run command</button>
+        </form>
+        <form id="rca-query-form" hidden>
+          <label><span id="rca-query-label">Query</span> <input id="rca-query" autocomplete="off" spellcheck="false"></label>
+          <button type="submit">Run query</button>
+          <button id="rca-snapshot" type="button" hidden>Snapshot state for later seeding</button>
+        </form>
+        <button id="rca-journal" type="button" hidden>Show mock request journal</button>
+        <pre id="rca-output" class="console"></pre>
+      </div>
+    </div>
   </section>
   <section id="evidence-panel" hidden>
     <h2>Human test evidence</h2>

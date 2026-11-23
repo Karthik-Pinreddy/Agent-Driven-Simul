@@ -63,6 +63,44 @@ def resource_request(service: str, name: str) -> dict:
     raise ValueError(f"Unsupported resource prepare {kind}")
 
 
+# How an uploaded fixture is loaded into an emulated service, keyed by emulator id and file suffix.
+# Commands run inside the service container with its own local client, after readiness and resource creation.
+SEED_LOADERS: dict[str, dict[str, list[str]]] = {
+    "postgres": {".sql": ["psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-d", "{database}", "-f", "{file}"]},
+    "mysql": {".sql": ["sh", "-c", "mysql {database} < {file}"]},
+    "mssql": {".sql": ["/opt/mssql-tools18/bin/sqlcmd", "-C", "-b", "-d", "{database}", "-i", "{file}"]},
+    "mongo": {".json": ["mongoimport", "--quiet", "--db", "{database}", "--collection", "{collection}", "--file", "{file}", "--jsonArray"],
+              ".ndjson": ["mongoimport", "--quiet", "--db", "{database}", "--collection", "{collection}", "--file", "{file}"],
+              ".js": ["mongosh", "--quiet", "{database}", "{file}"]},
+    "redis": {".redis": ["sh", "-c", "redis-cli < {file}"], ".txt": ["sh", "-c", "redis-cli < {file}"]},
+    "valkey": {".redis": ["sh", "-c", "valkey-cli < {file}"], ".txt": ["sh", "-c", "valkey-cli < {file}"]},
+    "rabbitmq": {".json": ["rabbitmqctl", "import_definitions", "{file}"]},
+    "elasticsearch": {".ndjson": ["curl", "-sf", "-H", "Content-Type: application/x-ndjson", "-XPOST", "http://localhost:9200/_bulk", "--data-binary", "@{file}"]},
+    "opensearch": {".ndjson": ["curl", "-sf", "-H", "Content-Type: application/x-ndjson", "-XPOST", "http://localhost:9200/_bulk", "--data-binary", "@{file}"]},
+    "cassandra": {".cql": ["cqlsh", "-f", "{file}"]},
+    "neo4j": {".cypher": ["sh", "-c", "cypher-shell -u neo4j -p \"$NEO4J_PASSWORD\" -f {file}"]},
+}
+SEED_DEFAULT_DATABASE = {"postgres": "postgres", "mysql": "mysql", "mssql": "master", "mongo": "app"}
+SEED_MAX_BYTES = 8 * 1024 * 1024
+
+
+def seed_loader(service: str, path: str) -> list[str] | None:
+    """The loader argv template for this emulator and fixture suffix, or None when the pair is unsupported."""
+    suffix = "." + path.rsplit(".", 1)[-1].casefold() if "." in path.rsplit("/", 1)[-1] else ""
+    return SEED_LOADERS.get(service, {}).get(suffix)
+
+
+def seed_request(seed: dict, container_path: str) -> list[str]:
+    """The concrete command that loads one fixture file already copied into the service container."""
+    template = seed_loader(seed["service"], seed["path"])
+    if template is None:
+        raise ValueError(f"No seed loader for {seed['service']} and {seed['path']}")
+    stem = seed["path"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    values = {"file": container_path, "database": _safe_name(seed.get("database") or SEED_DEFAULT_DATABASE.get(seed["service"], "app")),
+              "collection": _safe_name(seed.get("collection") or stem)}
+    return [part.format(**values) for part in template]
+
+
 def _match(files: dict[str, bytes], directory: str, entries: dict[str, dict]) -> dict | None:
     from platform.stages.services.match import client_ids
     found = [service_id for service_id in client_ids(files, directory) if service_id in entries]

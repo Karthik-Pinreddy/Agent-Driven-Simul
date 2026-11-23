@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 import uuid
@@ -18,6 +19,7 @@ from pathlib import Path, PurePosixPath
 
 from platform.change_policy import is_check_path, path_matches, protected_from_command
 from platform.egress import PROXY_PORT, proxy_configuration, proxy_environment, proxy_image
+from platform.mocks import MAPPINGS_DIR as MOCK_MAPPINGS_DIR
 from platform.profile import Application, Command, EGRESS_CPUS, EGRESS_MEMORY_MB, Port, ProjectProfile, RuntimeNetwork
 from platform.service_resources import resource_request
 from platform.redact import redact
@@ -62,6 +64,27 @@ def source_archive(files: dict[str, bytes], user: str) -> bytes:
     return buffer.getvalue()
 
 
+def _files_archive(files: dict[str, bytes], user: str) -> bytes:
+    """A tar of files owned by the container user, with parent directories, extracted into one destination."""
+    buffer = io.BytesIO()
+    uid, gid = (int(part) for part in user.split(":"))
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        directories = set()
+        for name in files:
+            parent = PurePosixPath(name).parent
+            directories.update(str(item) for item in (parent, *parent.parents) if str(item) != ".")
+        for name in sorted(directories, key=lambda item: (item.count("/"), item)):
+            entry = tarfile.TarInfo(name)
+            entry.type = tarfile.DIRTYPE
+            entry.mode, entry.uid, entry.gid = 0o755, uid, gid
+            archive.addfile(entry)
+        for name, content in sorted(files.items()):
+            entry = tarfile.TarInfo(name)
+            entry.size, entry.uid, entry.gid, entry.mode = len(content), uid, gid, 0o644
+            archive.addfile(entry, io.BytesIO(content))
+    return buffer.getvalue()
+
+
 def protected_files(files: dict[str, bytes], profile: ProjectProfile) -> list[str]:
     command_paths: set[str] = set()
     for application in profile.applications:
@@ -102,6 +125,8 @@ class DockerEnvironment:
         self.probe_container: str | None = None
         self.launches: dict[str, dict] = {}
         self.probe_hosts: dict[str, str] = {}
+        self.source_files: dict[str, bytes] = {}
+        self.overlay_paths: set[str] = {item.path for item in profile.overlays}
 
     def __enter__(self) -> "DockerEnvironment":
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -112,7 +137,7 @@ class DockerEnvironment:
         return False
 
     def run(self, args: list[str], stage: str, *, timeout: int = 120, check: bool = True, content: bytes | None = None,
-            diagnostic: bool = False) -> ExecResult:
+            diagnostic: bool = False, env: dict[str, str] | None = None) -> ExecResult:
         if self.cancel.is_set() and not diagnostic:
             raise ExecutionFailure("cancelled", "The job was cancelled.")
         remaining = min(timeout, 10) if diagnostic else (timeout if self.deadline is None else min(timeout, self.deadline - time.monotonic()))
@@ -123,7 +148,8 @@ class DockerEnvironment:
             raise ExecutionFailure("output_limit", "The job exceeded its total captured-output limit.")
         try:
             process = subprocess.Popen(["docker", *args], stdin=subprocess.PIPE if content is not None else subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       env=None if env is None else {**os.environ, **env})
         except OSError as exc:
             raise ExecutionFailure("setup_failure", "Docker could not be started. Check installation and PATH.") from exc
         captured = bytearray()
@@ -226,14 +252,15 @@ class DockerEnvironment:
     def start(self, image: str, network: str, alias: str, *, user: str | None, memory_mb: int, cpus: float,
               environment: dict[str, str], command: tuple[str, ...] = (), application: bool = False,
               ports: tuple = (), entrypoint: str | None = None, workdir: str | None = None,
-              allow_user_switch: bool = False) -> str:
+              allow_user_switch: bool = False, files: dict[str, bytes] | None = None, files_root: str = "/") -> str:
         if ports and network in {"none", "bridge"}:
             raise ExecutionFailure("setup_failure", "Published ports require the environment network.")
         if ports and not application and alias != "access-gateway":
             raise ExecutionFailure("setup_failure", "Only an application or the access gateway may publish loopback ports.")
         name = f"{self.prefix}-{alias}-{uuid.uuid4().hex[:6]}"
         self.containers.add(name)
-        args = ["run", "-d", "--name", name, "--label", "sandbox-runner=1",
+        # Seeded files (mock mappings) are copied before the first start so the image reads them at boot.
+        args = ["create" if files else "run", *([] if files else ["-d"]), "--name", name, "--label", "sandbox-runner=1",
             "--label", f"sandbox-job={self.directory.name}", "--network", network]
         if user:
             args += ["--user", user]
@@ -258,6 +285,9 @@ class DockerEnvironment:
             args += ["--env", f"{key}={value}"]
         args += [image, *(('infinity',) if application else command)]
         self.run(args, "container-start")
+        if files:
+            self.run(["cp", "-a", "-", f"{name}:{files_root}"], f"{alias}-seed-files", content=_files_archive(files, user or "10001:10001"))
+            self.run(["start", name], "container-start")
         return name
 
     def application(self, app: Application, image: str, network: str, *, publish: bool = False, preparation_proxy: bool = False) -> str:
@@ -380,6 +410,8 @@ class DockerEnvironment:
 
     def fingerprint(self, container: str, paths: list[str], *, diagnostic: bool = False) -> str:
         results = []
+        # A configuration overlay is a planned runtime copy, not an unexpected change.
+        paths = [path for path in paths if path not in self.overlay_paths]
         for offset in range(0, len(paths), 64):
             batch = paths[offset:offset + 64]
             result = self.run(["exec", "--workdir", "/work/source", container, "sha256sum", "--", *batch],
@@ -444,15 +476,17 @@ class DockerEnvironment:
 
     def _resolve_start(self, container: str, app: Application, image: str) -> None:
         """Use the planned command when it exists. Otherwise use the image's own command."""
-        check = self.execute(container, Command(("sh", "-c", "PATH=/tmp/.local/bin:$PATH command -v " + shlex.quote(app.start[0]))),
-                             "start-preflight", check=False, app=app)
-        if check.exit_code == 0:
-            return
+        if app.start:
+            check = self.execute(container, Command(("sh", "-c", "PATH=/tmp/.local/bin:$PATH command -v " + shlex.quote(app.start[0]))),
+                                 "start-preflight", check=False, app=app)
+            if check.exit_code == 0:
+                return
         config = self._image_config(image)
         argv = self._image_command(config)
         if not argv:
-            raise ExecutionFailure("setup_failure", f"start-preflight failed (exit {check.exit_code}): {app.start[0]} is not in the image and the image has no start command.")
-        ports = {item.port for item in app.readiness if item.probe == "tcp" and item.port}
+            planned = app.start[0] if app.start else "the Dockerfile"
+            raise ExecutionFailure("setup_failure", f"start-preflight failed: {planned} is not in the image and the image has no start command.")
+        ports = {item.port for item in app.readiness if item.probe in {"tcp", "http"} and item.port}
         planned = next(iter(ports)) if len(ports) == 1 else None
         env = {}
         content_roots = []
@@ -464,7 +498,10 @@ class DockerEnvironment:
                 updated = self._listen_value(value, planned)
                 if updated and updated != value:
                     env[key] = updated
-        self.launches[app.name] = {"argv": argv, "env": env, "content_roots": content_roots}
+        workdir = config.get("WorkingDir") if isinstance(config.get("WorkingDir"), str) else ""
+        # A Dockerfile image already holds its own copy of the code at WorkingDir; start there.
+        self.launches[app.name] = {"argv": argv, "env": env, "content_roots": content_roots,
+                                   "workdir": workdir if app.build_image is not None and workdir.startswith("/") else ""}
 
     @staticmethod
     def _bind_flag(flag: str) -> bool:
@@ -520,10 +557,11 @@ class DockerEnvironment:
 
     def _prepare(self, files: dict[str, bytes], protected: list[str], network: str) -> dict[str, tuple[str, str]]:
         prepared = {}
+        self.source_files = files
         for service in self.profile.services:
             self.resolve_image(service.image)
         for app in self.profile.applications:
-            identity = self.resolve_image(app.image)
+            identity = self._build_image(app, files, network) if app.build_image is not None else self.resolve_image(app.image)
             container = self.application(app, identity, network if app.install_network else "none", preparation_proxy=app.install_network)
             self.run(["cp", "-a", "-", container + ":/work"], "source-copy", content=source_archive(files, app.user))
             self.execute(container, Command(("sh", "-c", "command -v sha256sum")), "toolchain-check", app=app)
@@ -540,6 +578,84 @@ class DockerEnvironment:
             prepared[app.name] = (self.resolve_image(image), fingerprint)
             self.remove_containers({container})
         return prepared
+
+    def _build_image(self, app: Application, files: dict[str, bytes], network: str) -> str:
+        """Build the upload's own Dockerfile on the proxied preparation network. The result is a job-owned image."""
+        build = app.build_image
+        assert build is not None
+        if network == "none":
+            raise ExecutionFailure("setup_failure", "A Dockerfile build needs the proxied preparation network. Set install_network true.")
+        base = PurePosixPath(app.application_dir)
+        context_dir = str((base / build.context)) if build.context != "." else str(base)
+        context_dir = "" if context_dir == "." else context_dir.rstrip("/") + "/"
+        dockerfile_path = str(base / build.dockerfile) if str(base) != "." else build.dockerfile
+        if dockerfile_path not in files:
+            raise ExecutionFailure("setup_failure", f"The planned Dockerfile {build.dockerfile} is not in the imported source.")
+        if not dockerfile_path.startswith(context_dir):
+            raise ExecutionFailure("setup_failure", "The Dockerfile must be inside its build context.")
+        context_files = {path[len(context_dir):]: content for path, content in files.items() if path.startswith(context_dir)}
+        if sum(map(len, context_files.values())) > 64 * 1024 * 1024:
+            raise ExecutionFailure("setup_failure", "The build context exceeds the 64 MiB source budget.")
+        tag = f"{self.prefix}-{app.name}-built:local"
+        self.images.add(tag)
+        with tempfile.TemporaryDirectory(prefix="build-", dir=self.directory) as temporary:
+            root = Path(temporary)
+            for path, content in context_files.items():
+                target = root.joinpath(*path.split("/"))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+            args = ["build", "--network", network, "--file", str(root.joinpath(*dockerfile_path[len(context_dir):].split("/"))),
+                    "--tag", tag, "--label", "sandbox-runner=1", "--label", f"sandbox-job={self.directory.name}",
+                    "--memory", f"{app.memory_mb}m", "--memory-swap", f"{app.memory_mb}m",
+                    "--cpu-period", "100000", "--cpu-quota", str(int(app.cpus * 100000)), "--force-rm"]
+            if build.target:
+                args += ["--target", build.target]
+            for key, value in {**self.runtime_proxy_environment, **build.args}.items():
+                args += ["--build-arg", f"{key}={value}"]
+            args.append(str(root))
+            # BuildKit's default builder cannot attach to a custom network; the classic builder can.
+            self.run(args, f"{app.name}-image-build", timeout=min(1800, self.profile.timeout), env={"DOCKER_BUILDKIT": "0"})
+        return self.resolve_image(tag)
+
+    def _write_overlays(self, container: str, app: Application) -> None:
+        """Render planned configuration values into the container copy of each file. The snapshot stays unchanged."""
+        from platform.config_overlay import apply_overlays
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        for overlay in self.profile.overlays:
+            if overlay.target == app.name:
+                grouped.setdefault(overlay.path, []).append((overlay.key, overlay.value))
+        if not grouped:
+            return
+        rendered = {}
+        for path, entries in grouped.items():
+            try:
+                rendered[path] = apply_overlays(self.source_files.get(path, b""), path, entries)
+            except RunnerError as error:
+                raise ExecutionFailure("setup_failure", f"Configuration overlay for {path} failed: {error}") from None
+        self.run(["cp", "-a", "-", container + ":/work"], f"{app.name}-config-overlay", content=source_archive(rendered, app.user))
+
+    def _seed_service(self, container: str, service_name: str) -> None:
+        """Load planned fixture files into an emulated service with its own local client."""
+        from platform.service_resources import seed_request
+        seeds = [item for item in self.profile.seeds if item["target"] == service_name]
+        if not seeds:
+            return
+        files = {}
+        for index, seed in enumerate(seeds):
+            content = self.source_files.get(seed["path"])
+            if content is None:
+                raise ExecutionFailure("setup_failure", f"The seed file {seed['path']} is not in the prepared source.")
+            files[f"{index:02d}-{seed['path'].rsplit('/', 1)[-1]}"] = content
+        self.run(["exec", container, "mkdir", "-p", "/tmp/sandbox-seed"], f"{service_name}-seed", timeout=30)
+        self.run(["cp", "-a", "-", f"{container}:/tmp/sandbox-seed"], f"{service_name}-seed", content=_files_archive(files, "10001:10001"))
+        for name, seed in zip(files, seeds):
+            try:
+                argv = seed_request(seed, f"/tmp/sandbox-seed/{name}")
+            except ValueError as error:
+                raise ExecutionFailure("setup_failure", str(error)) from None
+            result = self.run(["exec", container, *argv], f"{service_name}-seed", check=False, timeout=600)
+            if result.exit_code:
+                raise ExecutionFailure("setup_failure", f"Loading {seed['path']} into {service_name} failed (exit {result.exit_code}): {result.log[-400:]}")
 
     def _create_service_resources(self, container: str, service_name: str) -> None:
         """Create named resources the source uses inside an emulated service."""
@@ -620,6 +736,9 @@ class DockerEnvironment:
 
     def _start_workdir(self, container: str, app: Application) -> str:
         """Use the repository root when the start file is not inside the component directory."""
+        launch = self.launches.get(app.name)
+        if launch and launch.get("workdir"):
+            return launch["workdir"]
         base = PurePosixPath("/work/source") / app.application_dir
         parts = PurePosixPath(app.application_dir).parts
         repository = PurePosixPath("/work/source/repositories") / parts[1] if len(parts) >= 2 and parts[0] == "repositories" else base
@@ -650,9 +769,22 @@ class DockerEnvironment:
     def _log_mark(self, container: str) -> str:
         return self.run(["logs", "--tail", "30", container], "container-log", check=False).output
 
+    @staticmethod
+    def _http_probe_script(host: str, port: int, path: str) -> str:
+        """A plain GET over bash /dev/tcp from the proxy container; prints the HTTP status line."""
+        safe_path = path.replace("\\", "%5C").replace("'", "%27").replace("%", "%%")
+        request = f"GET {safe_path} HTTP/1.1\\r\\nHost: {host}\\r\\nUser-Agent: sandbox-readiness\\r\\nConnection: close\\r\\n\\r\\n"
+        return (f"exec 3<>/dev/tcp/{host}/{port}; printf '{request}' >&3; "
+                "IFS= read -r -t 8 status <&3; exec 3>&-; printf '%s\\n' \"$status\"")
+
+    @staticmethod
+    def _http_status(output: str) -> int | None:
+        match = re.search(r"^HTTP/\d(?:\.\d)?\s+(\d{3})", output.strip(), re.M)
+        return int(match.group(1)) if match else None
+
     def _warm_start(self, container: str, app: Application) -> None:
         """Run the start command once so first-start downloads are saved in the prepared image."""
-        port = next((item.port for item in app.readiness if item.probe == "tcp" and item.port), None)
+        port = next((item.port for item in app.readiness if item.probe in {"tcp", "http"} and item.port), None)
         if port is None:
             return
         workdir = self._start_workdir(container, app)
@@ -676,16 +808,23 @@ class DockerEnvironment:
         last_growth = started
         while True:
             remaining = max(1, int(min(deadline, cap) - time.monotonic()))
-            if command.probe == "tcp":
+            if command.probe in {"tcp", "http"}:
                 if self.probe_container is None or container not in self.containers:
-                    raise ExecutionFailure("setup_failure", "TCP readiness requires an owned target and the platform probe container.")
-                script = f"exec 3<>/dev/tcp/{self._probe_host(container)}/{command.port}"
+                    raise ExecutionFailure("setup_failure", f"{command.probe.upper()} readiness requires an owned target and the platform probe container.")
+                host = self._probe_host(container)
+                if command.probe == "tcp":
+                    script = f"exec 3<>/dev/tcp/{host}/{command.port}"
+                else:
+                    script = self._http_probe_script(host, command.port, command.path)
                 try:
-                    ready = self.run(["exec", self.probe_container, "bash", "-c", script], stage, timeout=min(remaining, 5), check=False)
+                    ready = self.run(["exec", self.probe_container, "bash", "-c", script], stage, timeout=min(remaining, 10), check=False)
                 except ExecutionFailure as error:
                     if error.kind != "timeout":
                         raise
                     ready = ExecResult(1, "")
+                if command.probe == "http" and ready.exit_code == 0:
+                    code = self._http_status(ready.output)
+                    ready = ExecResult(0 if code is not None and command.accepts(code) else 1, ready.log)
                 if ready.exit_code and app is not None and self._main_alive(container) is False:
                     raise ExecutionFailure("setup_failure", f"{stage} stopped before it was ready: {self._log_tail(container)}")
                 if ready.exit_code and not self._is_running(container):
@@ -736,16 +875,21 @@ class DockerEnvironment:
                     command = service.command
                     workdir = None
                     for attempt in range(2):
+                        mock_files = self.profile.mock_files.get(service.name)
+                        seeded = ({f"{MOCK_MAPPINGS_DIR.removeprefix('/tmp/')}/{file}": content for file, content in mock_files.items()}
+                                  if mock_files else None)
                         container = self.start(self.resolve_image(service.image), network, service.name,
                                                user=None if service.fidelity == "emulated" else service.user,
                                                memory_mb=service.memory_mb, cpus=service.cpus,
                                                environment=service.environment | self.runtime_proxy_environment,
                                                command=command, workdir=workdir,
-                                               allow_user_switch=service.fidelity == "emulated")
+                                               allow_user_switch=service.fidelity == "emulated",
+                                               files=seeded, files_root="/tmp")
                         stack.containers.add(container)
                         try:
                             self.wait_ready(container, service.readiness, f"{name}-ready")
                             self._create_service_resources(container, service.name)
+                            self._seed_service(container, service.name)
                             break
                         except ExecutionFailure:
                             rewritten = self._writable_command(container, command) if attempt == 0 else None
@@ -766,6 +910,7 @@ class DockerEnvironment:
                 stack.containers.add(container)
                 stack.applications[name] = container
                 self.assert_integrity(container, paths, fingerprint)
+                self._write_overlays(container, app)
                 for command in app.build:
                     self.execute(container, command, f"{name}-build", app=app)
                 for command in app.seed:
@@ -780,6 +925,7 @@ class DockerEnvironment:
             yield stack
         finally:
             try:
+                self.export_recordings(stack)
                 self.collect_diagnostics(stack.containers, "manual")
             finally:
                 self.remove_containers(stack.containers)
@@ -788,6 +934,26 @@ class DockerEnvironment:
                     self.remove_network(extra)
                 self.runtime_proxy_environment = {}
                 self.probe_container = None
+
+    def export_recordings(self, stack: RunningStack) -> None:
+        """Copy recorded WireMock mappings out of record-mode mock containers into the session report."""
+        from platform.mocks import RECORDINGS_FLAG
+        for service in self.profile.services:
+            if service.fidelity != "mocked" or RECORDINGS_FLAG not in service.environment.get("WIREMOCK_OPTIONS", ""):
+                continue
+            container = next((name for name in stack.containers if f"-{service.name}-" in name), None)
+            if container is None:
+                continue
+            destination = self.directory / "recordings" / service.name
+            destination.mkdir(parents=True, exist_ok=True)
+            result = self.run(["cp", f"{container}:{MOCK_MAPPINGS_DIR}/.", str(destination)], f"{service.name}-recordings", check=False, diagnostic=True)
+            if result.exit_code:
+                self.diagnostic_errors.append(f"Recordings for {service.name} were not exported: {result.log[-300:]}")
+                continue
+            # Seeded pack files are platform output, not recordings; keep only what WireMock wrote.
+            for path in destination.glob("*.json"):
+                if path.name[:3] in {"00-", "01-", "10-", "90-"}:
+                    path.unlink()
 
     @staticmethod
     def require_running(containers: set[str], states: dict[str, dict]) -> None:

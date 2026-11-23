@@ -58,6 +58,13 @@ def referenced_files(plan: dict, repositories: dict[str, dict[str, bytes]]) -> l
             for candidate in _source_arguments(argv):
                 if candidate not in available and not any(path.endswith("/" + candidate) for path in available):
                     missing.append(candidate)
+        build = application.get("build_image")
+        if isinstance(build, dict) and isinstance(build.get("dockerfile"), str):
+            dockerfile = build["dockerfile"]
+            directory = str(application.get("application_dir") or ".")
+            scoped = dockerfile if directory == "." else f"{directory}/{dockerfile}"
+            if not any(path == dockerfile or path.endswith("/" + dockerfile) or path.endswith("/" + scoped) for path in available):
+                missing.append(dockerfile)
     return list(dict.fromkeys(missing))
 
 
@@ -91,7 +98,7 @@ def plan_support_errors(plan: dict, repositories: dict[str, dict[str, bytes]]) -
         errors.append("The plan references files that are not in the imported source: " + ", ".join(missing))
     profile = plan.get("profile") or {}
     images = [item.get("image") for group in ("applications", "services") for item in profile.get(group) or []
-              if isinstance(item, dict) and item.get("image")]
+              if isinstance(item, dict) and item.get("image") and not item.get("build_image")]
     unlisted = unlisted_images(images)
     if unlisted:
         errors.append("The registry does not list these image tags: " + ", ".join(unlisted))

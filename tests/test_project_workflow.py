@@ -34,22 +34,33 @@ def input_analysis(repository="a" * 32):
 
 
 def model_findings(value):
+    """Translate the stored findings shape into the strict wire shape finish_analysis accepts."""
     result = copy.deepcopy(value)
     optional = set(REQUIREMENT_SCHEMA["properties"]) - set(REQUIREMENT_SCHEMA["required"])
+    connections = result.pop("connections", [])
     for component in result["components"]:
+        component["connections"] = [{key: item for key, item in connection.items() if key != "source"}
+                                    for connection in connections if connection.get("source") == component["component_id"]]
         component["runtimes"] = [{"name": name, "version": version} for name, version in component["runtimes"].items()]
         requirements = component["input_requirements"]
         component["input_requirements"] = []
         dependencies = {item["name"]: item for item in component["dependencies"]}
         for dependency in dependencies.values():
             dependency.setdefault("local_assessment", None)
+            if isinstance(dependency["local_assessment"], dict):
+                dependency["local_assessment"].setdefault("documentation", None)
             dependency["input_requirements"] = []
         for name, requirement in requirements.items():
             parent = dependencies[requirement["dependency"]] if requirement["dependency"] is not None else component
             fields = {**dict.fromkeys(optional), **{field: content for field, content in requirement.items() if field != "dependency"}}
+            if fields["binding"] == "environment":
+                del fields["environment_override"]
             if parent is not component and parent["provisioning"] in {"local", "emulated", "mocked", "external"}:
                 del fields["provided_by"]
             parent["input_requirements"].append({"variable": name, "requirement": fields})
+    for disposition in result.get("repository_dispositions", []):
+        component_ids = disposition.pop("component_ids", [])
+        disposition["consumers"] = [] if disposition.get("role") == "application" else component_ids
     return result
 
 
@@ -59,7 +70,7 @@ class AgentBudgetTests(unittest.TestCase):
 
         configuration = {"SANDBOX_MODEL_ENDPOINT": "https://model.invalid/v1/", "SANDBOX_MODEL_NAME": "fixture",
                          "SANDBOX_MODEL_API_KEY": "synthetic-key", **(overrides or {})}
-        with patch("platform.setup_agent.dotenv_values", return_value=configuration), \
+        with patch("platform.agent.settings.dotenv_values", return_value=configuration), \
                 patch.dict("os.environ", {}, clear=True):
             return AgentSettings.load()
 
@@ -100,10 +111,10 @@ class ModelRetryTests(unittest.TestCase):
 
         self.assertEqual(_retry_delay(httpx.Headers({"retry-after-ms": "1250", "retry-after": "9"}), 0), 1.25)
         self.assertEqual(_retry_delay(httpx.Headers({"retry-after": "12"}), 0), 12)
-        with patch("platform.setup_agent.time.time", return_value=100):
+        with patch("platform.agent.tools.time.time", return_value=100):
             self.assertEqual(_retry_delay(httpx.Headers({"retry-after": "Thu, 01 Jan 1970 00:02:40 GMT"}), 0), 60)
         for value in ("invalid", "nan", "inf", "-1"):
-            with self.subTest(value=value), patch("platform.setup_agent.random.uniform", return_value=0.5):
+            with self.subTest(value=value), patch("platform.agent.tools.random.uniform", return_value=0.5):
                 self.assertEqual(_retry_delay(httpx.Headers({"retry-after": value}), 2), 8.5)
 
     def test_retries_are_bounded_and_other_statuses_are_not_retried(self):
@@ -130,7 +141,7 @@ class ModelRetryTests(unittest.TestCase):
         self.assertEqual(client.chat.completions.create.call_count, 1)
         client.reset_mock()
         tools.deadline = 105
-        with patch("platform.setup_agent.time.monotonic", return_value=100), \
+        with patch("platform.agent.loop.time.monotonic", return_value=100), \
                 patch.object(tools.cancelled, "wait") as wait, self.assertRaisesRegex(RunnerError, "beyond"):
             _request_completion(client, tools, None, model="fixture")
         self.assertEqual(client.chat.completions.create.call_count, 1)
@@ -194,7 +205,7 @@ class SourceRedactionTests(unittest.TestCase):
     def test_secret_replacement_does_not_corrupt_longer_identifiers(self):
         from platform.setup_agent import _sanitize
 
-        with patch("platform.setup_agent.scan_line", return_value=[SimpleNamespace(type="Secret Keyword", secret_value="abc")]):
+        with patch("platform.agent.settings.scan_line", return_value=[SimpleNamespace(type="Secret Keyword", secret_value="abc")]):
             self.assertEqual(_sanitize('abc_password = "abc"'), 'abc_password = "[REDACTED_SECRET]"')
 
     def test_source_tools_preserve_evidence_lines_and_hide_values(self):
@@ -231,7 +242,7 @@ class SourceRedactionTests(unittest.TestCase):
         content = (("fixture setting " * 50) + "\n") * 200
         files = {f"settings-{index}.py": content.encode() for index in range(8)}
         tools = RepositoryTools({repository: files})
-        with patch("platform.setup_agent._sanitize", side_effect=lambda line: line):
+        with patch("platform.agent.tools._sanitize", side_effect=lambda line: line):
             result = tools.call("read_files", {"repository_id": repository,
                 "requests": [{"path": path} for path in files]})
             self.assertLessEqual(len(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode()), 16000)
@@ -315,7 +326,7 @@ class SourceRedactionTests(unittest.TestCase):
         repository = "a" * 32
         content = (("fixture setting " * 100) + "\n") * 200
         tools = RepositoryTools({repository: {f"config/settings-{index}.txt": content.encode() for index in range(10)}})
-        with patch("platform.setup_agent._sanitize", side_effect=lambda line: line):
+        with patch("platform.agent.tools._sanitize", side_effect=lambda line: line):
             initial = tools.initial_context()
             previews = initial["preloaded_sources"]
             self.assertEqual(len(previews), 4)
@@ -334,7 +345,7 @@ class SourceRedactionTests(unittest.TestCase):
         tools = RepositoryTools({repository: {"settings.py": (("fixture setting " * 50 + "\n") * 65).encode()}})
         offset = 0
         found = []
-        with patch("platform.setup_agent._sanitize", side_effect=lambda line: line):
+        with patch("platform.agent.tools._sanitize", side_effect=lambda line: line):
             for attempt in range(10):
                 result = tools.call("search_files", {"repository_id": repository, "text": "fixture", "offset": offset})
                 self.assertLessEqual(len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()), 16000)
@@ -370,7 +381,7 @@ class SourceRedactionTests(unittest.TestCase):
 
         repository = "a" * 32
         tools = RepositoryTools({repository: {"main.py": b"import os\n" + b"fixture detail " * 100 + b"\n"}})
-        with patch("platform.setup_agent._sanitize", side_effect=lambda line: line):
+        with patch("platform.agent.tools._sanitize", side_effect=lambda line: line):
             result = tools._read_range(repository, {"path": "main.py"}, 200)
         tools._remember_source(result, repository)
         self.assertIn((repository, "main.py", 2), tools.cache)
@@ -433,7 +444,9 @@ class InputProtectionTests(unittest.TestCase):
         self.assertEqual(result["components"][0]["values"], {"RemoteProvider_Key": None})
         component["dependencies"][0]["provisioning"] = "emulated"
         component["input_requirements"]["Storage_Connection"]["provided_by"] = "platform"
-        self.assertEqual(empty_inputs(analysis), result)
+        self.assertEqual(empty_inputs(analysis)["components"], result["components"])
+        self.assertEqual([item["dependency"] for item in result["setup"]["external_services"]], ["object-storage", "remote-provider"])
+        self.assertEqual([item["dependency"] for item in empty_inputs(analysis)["setup"]["external_services"]], ["remote-provider"])
         del component["dependencies"][1]["local_assessment"]
         self.assertEqual(empty_inputs(analysis)["components"], [])
 
@@ -463,10 +476,11 @@ class InputProtectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             controller = Controller(Path(directory))
             try:
-                source = controller.sources.create("audit", {"app.py": b"pass\n"}, {"kind": "zip"})
+                source = controller.sources.create("audit", {"app.py": b"import os\nSTORAGE_URL = os.getenv('STORAGE_URL')\n"}, {"kind": "zip"})
                 project = controller.projects.create("audit", "Migration", [source["source_id"]])
                 analysis = input_analysis(source["source_id"])
                 inputs = empty_inputs(analysis)
+                inputs["setup"]["external_services"][0]["mode"] = "real"
                 url = "https://storage.example/container?sig=synthetic-old-signature"
                 inputs["components"][0]["values"]["STORAGE_URL"] = url
                 controller.projects.update(project["project_id"], "audit", project["revision"],
@@ -565,13 +579,13 @@ class ProjectResolutionTests(unittest.TestCase):
         self.assertEqual(observed, [False])
         self.assertEqual(saved["inputs"]["components"], [])
         with patch("platform.controller.analyze", side_effect=model) as planned:
-            self.controller._generate_project_plan("audit", saved)
+            self.controller._generate_project_plan("audit", saved, object())
             self.assertEqual(planned.call_count, 1)
         saved = self.controller.projects.get(project["project_id"], "audit")
         self.assertEqual(saved["state"], "plan_ready", saved.get("error"))
         bound = bind_profile(saved["plan"], saved, "audit", self.controller.input_secrets)
         secret = bound.applications[0].runtime_environment["APP_SECRET"]
-        self.assertEqual(len(secret), 64)
+        self.assertRegex(secret, r"^Sandbox_[0-9a-f]{16}aA1!$")
         with patch("platform.controller.agent_status", return_value={"configured": True}):
             view = self.controller.project("audit", project["project_id"])
         self.assertNotIn(secret, json.dumps(view))
@@ -628,7 +642,9 @@ class ProjectResolutionTests(unittest.TestCase):
         component = findings["components"][0]
         component["dependencies"] = [{"name": "unresolved-device", "provisioning": "unknown",
             "reason": "Capability has not been established.", "capabilities": ["Device capability"], "evidence": component["evidence"]}]
+        component["input_requirements"]["APP_SECRET"].update(dependency="unresolved-device", provided_by="team")
         analysis = validate_analysis(findings, self.repositories)
+        self.assertTrue(analysis["blockers"])
         plan = {**copy.deepcopy(self.plan), "blocker_resolutions": [{"blocker_index": 0,
             "resolution": "Claim that an ordinary image resolves the unknown device.",
             "actions": [{"target": "web", "kind": "image", "reference": None}]}]}
@@ -659,7 +675,9 @@ class ProjectResolutionTests(unittest.TestCase):
         self.findings["components"][0]["input_requirements"]["APP_SECRET"].update(
             provided_by="team", dependency="remote-provider", reason="An external signing value owned by the team")
         self.findings["blockers"] = ["Another component needs an unsupported runtime capability."]
-        project = self.controller.projects.update(self.project["project_id"], "audit", 1, {"state": "analyzing"})
+        real = {"analysis_id": "pending", "components": [], "setup": {"runtime_versions": [], "external_services": [
+            {"repository_id": self.repository, "component_id": "web", "dependency": "remote-provider", "mode": "real"}]}}
+        project = self.controller.projects.update(self.project["project_id"], "audit", 1, {"state": "analyzing", "inputs": real})
         blocked_plan = {**copy.deepcopy(self.plan), "blockers": self.findings["blockers"]}
         with patch("platform.controller.analyze", side_effect=[validate_analysis(self.findings, self.repositories), blocked_plan]) as model:
             self.controller._analyze_project("audit", project, object())
@@ -697,6 +715,7 @@ class ProjectResolutionTests(unittest.TestCase):
         findings["components"][0]["input_requirements"]["APP_SECRET"].update(
             provided_by="team", dependency="remote-provider", reason="External signing value")
         submitted = empty_inputs(findings)
+        submitted["setup"]["external_services"][0]["mode"] = "real"
         submitted["components"][0]["values"]["APP_SECRET"] = "synthetic-private-team-value"
         values = save_input_values(findings, submitted, None, self.controller.input_secrets, "audit:" + self.project["project_id"])
         project = self.controller.projects.update(self.project["project_id"], "audit", 1,
@@ -766,6 +785,7 @@ class ProjectResolutionTests(unittest.TestCase):
         component["input_requirements"]["APP_SECRET"].update(provided_by="team", dependency="external-provider")
         findings["blockers"] = ["The service must remain external because no equivalent local substitute is available."]
         findings = validate_analysis(findings, self.repositories)
+        findings["analysis_id"] = "c" * 32
         plan = copy.deepcopy(self.plan)
         plan.update(platform_bindings=[], local_secrets=[], input_bindings=[{
             "repository_id": self.repository, "component_id": "web", "variable": "APP_SECRET", "target": "web", "environment_variable": "APP_SECRET"}],
@@ -823,7 +843,8 @@ class ProjectResolutionTests(unittest.TestCase):
         saved = self.controller.projects.update(self.project["project_id"], "audit", 1,
             {"state": "blocked", "analysis": findings, "inputs": None})
         view = Controller._project_view(saved)
-        self.assertIsNone(view["inputs"])
+        self.assertEqual(view["inputs"]["components"], [])
+        self.assertEqual([item["mode"] for item in view["inputs"]["setup"]["external_services"]], ["mock"])
         self.assertIn("local capability assessment", view["progress"])
         self.assertNotIn("local_assessment", saved["analysis"]["components"][0]["dependencies"][0])
 
@@ -927,8 +948,9 @@ class ProjectResolutionTests(unittest.TestCase):
         self.assertEqual(canonical["components"][0]["input_requirements"]["APP_SECRET"]["dependency"], "renamed-store")
         validate_analysis(canonical, self.repositories)
         wire["components"][0]["input_requirements"].append(copy.deepcopy(nested["input_requirements"][0]))
-        with self.assertRaisesRegex(RunnerError, "duplicate"):
-            _findings_arguments(wire)
+        merged = _findings_arguments(wire)["components"][0]["input_requirements"]
+        self.assertEqual(list(merged), ["APP_SECRET"])
+        self.assertEqual(merged["APP_SECRET"]["dependency"], "renamed-store")
 
     def test_resolved_dependency_ownership_is_derived_not_generated(self):
         from platform.setup_agent import _findings_arguments, analysis_tools
@@ -958,8 +980,8 @@ class ProjectResolutionTests(unittest.TestCase):
                     validate_analysis(canonical, self.repositories)
                 nested["provided_by"] = "team" if owner == "platform" else "platform"
                 self.assertFalse(Draft202012Validator(analysis_tools()[-1]["function"]["parameters"]).is_valid(wire))
-                with self.assertRaisesRegex(RunnerError, "provided_by is assigned by the platform"):
-                    _findings_arguments(wire)
+                derived = _findings_arguments(wire)["components"][0]["input_requirements"]["APP_SECRET"]
+                self.assertEqual(derived["provided_by"], owner)
 
     def test_unknown_dependency_stays_blocked_without_invented_ownership(self):
         from platform.setup_agent import _findings_arguments, analysis_tools
@@ -986,11 +1008,13 @@ class ProjectResolutionTests(unittest.TestCase):
         wire["components"][0]["dependencies"] = [{"name": "remote-store", "provisioning": "external", "reason": "Fixture service",
             "capabilities": ["External configuration"], "evidence": self.findings["components"][0]["evidence"],
             "input_requirements": [entry]}]
-        with self.assertRaisesRegex(RunnerError, "provided_by is assigned by the platform"):
-            validate_analysis(_findings_arguments(wire), self.repositories)
+        self.assertEqual(entry["requirement"]["provided_by"], "platform")
+        canonical = _findings_arguments(wire)["components"][0]["input_requirements"]["APP_SECRET"]
+        self.assertEqual((canonical["dependency"], canonical["provided_by"]), ("remote-store", "team"))
+        validate_analysis(_findings_arguments(wire), self.repositories)
         entry["requirement"]["dependency"] = "invented-other-store"
-        with self.assertRaisesRegex(RunnerError, "Do not copy a dependency"):
-            _findings_arguments(wire)
+        canonical = _findings_arguments(wire)["components"][0]["input_requirements"]["APP_SECRET"]
+        self.assertEqual((canonical["dependency"], canonical["provided_by"]), ("remote-store", "team"))
 
     def test_findings_support_more_than_six_repositories(self):
         from platform.setup_agent import _findings_arguments, analysis_tools
@@ -1039,7 +1063,7 @@ class ProjectResolutionTests(unittest.TestCase):
         validator = Draft202012Validator(analysis_tools()[-1]["function"]["parameters"])
         for field in ("summary", "connections", "blockers"):
             wire = model_findings(self.findings)
-            del wire[field]
+            del (wire["components"][0] if field == "connections" else wire)[field]
             with self.subTest(field=field):
                 self.assertFalse(validator.is_valid(wire))
         wire = model_findings(self.findings)
@@ -1052,13 +1076,17 @@ class ProjectResolutionTests(unittest.TestCase):
     def test_findings_adapter_rejects_duplicate_and_malformed_entries(self):
         from platform.setup_agent import _findings_arguments
 
-        for field in ("runtimes", "input_requirements"):
-            wire = model_findings(self.findings)
-            wire["components"][0]["runtimes"] = [{"name": "python", "version": None}]
-            entries = wire["components"][0][field]
-            entries.append(copy.deepcopy(entries[0]))
-            with self.subTest(field=field), self.assertRaisesRegex(RunnerError, "duplicate"):
-                _findings_arguments(wire)
+        wire = model_findings(self.findings)
+        runtimes = wire["components"][0]["runtimes"]
+        runtimes[:] = [{"name": "python", "version": None}, {"name": "python", "version": "3.12"}, {"name": "python", "version": None}]
+        entries = wire["components"][0]["input_requirements"]
+        duplicate = copy.deepcopy(entries[0])
+        duplicate["requirement"]["required"] = False
+        entries.append(duplicate)
+        canonical = _findings_arguments(wire)["components"][0]
+        self.assertEqual(canonical["runtimes"], {"python": "3.12"})
+        self.assertEqual(list(canonical["input_requirements"]), ["APP_SECRET"])
+        self.assertTrue(canonical["input_requirements"]["APP_SECRET"]["required"])
         wire = model_findings(self.findings)
         wire["components"][0]["input_requirements"][0]["unexpected"] = "not dropped"
         with self.assertRaisesRegex(RunnerError, "invalid fields"):
@@ -1414,7 +1442,7 @@ class ProjectResolutionTests(unittest.TestCase):
                                    usage=SimpleNamespace(total_tokens=100))
 
         with patch.object(AgentSettings, "client") as factory, \
-                patch("platform.setup_agent._CHECKPOINT_SOURCE_BYTES", 2000), \
+                patch("platform.agent.loop._CHECKPOINT_SOURCE_BYTES", 2000), \
                 patch.object(RepositoryTools, "call", autospec=True, side_effect=RepositoryTools.call) as source_tools:
             factory.return_value.__enter__.return_value.chat.completions.create.side_effect = create
             settings = AgentSettings("openai_compatible", "https://model.invalid/v1", "fixture", "fixture-key", "")
@@ -1504,11 +1532,13 @@ class ProjectResolutionTests(unittest.TestCase):
         for planning in (None, analysis):
             final_name = "finish_plan" if planning is not None else "finish_analysis"
             with self.subTest(final_name=final_name), patch.object(AgentSettings, "client") as factory:
-                message = ChatCompletionMessage(role="assistant", tool_calls=[{
-                    "id": "fixture", "type": "function", "function": {"name": final_name, "arguments": "{}"}}])
                 client = factory.return_value.__enter__.return_value
-                client.chat.completions.create.return_value = SimpleNamespace(
-                    choices=[SimpleNamespace(message=message, finish_reason="tool_calls")],
+                drafts = iter(range(1, 10))
+                client.chat.completions.create.side_effect = lambda **kwargs: SimpleNamespace(
+                    choices=[SimpleNamespace(message=ChatCompletionMessage(role="assistant", tool_calls=[{
+                        "id": "fixture", "type": "function",
+                        "function": {"name": final_name, "arguments": json.dumps({"draft": next(drafts)})}}]),
+                        finish_reason="tool_calls")],
                     usage=SimpleNamespace(total_tokens=100))
                 settings = AgentSettings("openai_compatible", "https://model.invalid/v1", "fixture", "fixture-key", "",
                                          max_invalid_finalizations=3)
@@ -1531,7 +1561,7 @@ class ProjectResolutionTests(unittest.TestCase):
 
         with patch.object(AgentSettings, "client") as factory:
             client = factory.return_value.__enter__.return_value
-            client.chat.completions.create.side_effect = [response({}), response({}), response(self.findings)]
+            client.chat.completions.create.side_effect = [response({"draft": 1}), response({"draft": 2}), response(model_findings(self.findings))]
             settings = AgentSettings("openai_compatible", "https://model.invalid/v1", "fixture", "fixture-key", "")
             result = analyze(self.repositories, settings=settings)
         self.assertEqual(result["model_usage"]["steps"], 3)
@@ -1549,7 +1579,7 @@ class ProjectResolutionTests(unittest.TestCase):
 
         with patch.object(AgentSettings, "client") as factory:
             client = factory.return_value.__enter__.return_value
-            client.chat.completions.create.side_effect = [response({})] * 4 + [response(model_findings(self.findings))]
+            client.chat.completions.create.side_effect = [response({"draft": index}) for index in range(4)] + [response(model_findings(self.findings))]
             settings = AgentSettings("openai_compatible", "https://model.invalid/v1", "fixture", "fixture-key", "")
             result = analyze(self.repositories, settings=settings)
         self.assertEqual(result["model_usage"]["steps"], 5)

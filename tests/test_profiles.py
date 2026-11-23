@@ -27,6 +27,54 @@ def manual_profile() -> dict:
 
 
 class ProfileTests(unittest.TestCase):
+    def test_http_readiness_probe_is_a_platform_get_not_a_command(self) -> None:
+        profile = manual_profile()
+        profile["applications"][0]["readiness"] = [{"probe": "http", "port": 8080, "path": "/health", "status": [200, 204], "timeout": 60}]
+        probe = ProjectProfile.parse(profile).applications[0].readiness[0]
+        self.assertEqual((probe.probe, probe.port, probe.path, probe.status), ("http", 8080, "/health", (200, 204)))
+        self.assertTrue(probe.accepts(204))
+        self.assertFalse(probe.accepts(500))
+        self.assertTrue(ProjectProfile.parse(manual_profile() | {"applications": [profile["applications"][0] | {"readiness": [{"probe": "http", "port": 8080, "path": "/"}]}]}).applications[0].readiness[0].accepts(404))
+        for bad in ({"probe": "http"}, {"probe": "http", "port": 8080, "path": "health"},
+                    {"probe": "tcp", "port": 8080, "path": "/"}, {"probe": "http", "port": 8080, "path": "/", "status": [99]}):
+            with self.subTest(bad=bad), self.assertRaises(ProfileError):
+                ProjectProfile.parse(manual_profile() | {"applications": [profile["applications"][0] | {"readiness": [bad]}]})
+
+    def test_a_dockerfile_build_replaces_the_image_and_may_use_its_own_start(self) -> None:
+        profile = manual_profile()
+        application = profile["applications"][0]
+        del application["image"]
+        del application["start"]
+        application["build_image"] = {"dockerfile": "Dockerfile", "context": ".", "target": "runtime", "args": {"APP_ENV": "sandbox"}}
+        application["install_network"] = True
+        parsed = ProjectProfile.parse(profile).applications[0]
+        self.assertEqual(parsed.image, "")
+        self.assertEqual(parsed.start, ())
+        self.assertEqual(parsed.build_image.dockerfile, "Dockerfile")
+        self.assertEqual(parsed.build_image.args, {"APP_ENV": "sandbox"})
+        for changes in ({"image": "python:3.12-slim"}, {"install_network": False},
+                        {"build_image": {"dockerfile": "../Dockerfile", "context": "."}},
+                        {"build_image": {"dockerfile": "Dockerfile", "context": ".", "args": {"HTTP_PROXY": "x"}}}):
+            with self.subTest(changes=changes), self.assertRaises(ProfileError):
+                ProjectProfile.parse(manual_profile() | {"applications": [application | changes]})
+        no_image = manual_profile()
+        del no_image["applications"][0]["image"]
+        with self.assertRaises(ProfileError):
+            ProjectProfile.parse(no_image)
+
+    def test_configuration_overlays_are_redacted_and_must_target_an_application(self) -> None:
+        profile = manual_profile()
+        profile["config_overlays"] = [{"target": "web", "path": "appsettings.json", "key": "Storage:Key", "value": "synthetic-private-overlay", "sensitive": True},
+                                      {"target": "web", "path": "app.properties", "key": "endpoint", "value": "http://example.test"}]
+        parsed = ProjectProfile.parse(profile)
+        self.assertIn("synthetic-private-overlay", parsed.secret_values)
+        self.assertNotIn("http://example.test", parsed.secret_values)
+        self.assertEqual(parsed.overlay_paths("web"), ["appsettings.json", "app.properties"])
+        self.assertEqual({item["value"] for item in parsed.public_data["config_overlays"]}, {"[redacted]"})
+        profile["config_overlays"][0]["target"] = "worker"
+        with self.assertRaises(ProfileError):
+            ProjectProfile.parse(profile)
+
     def test_manual_profile_has_no_application_test_or_verdict_contract(self) -> None:
         profile = ProjectProfile.parse(manual_profile())
         self.assertFalse(hasattr(profile, "check"))

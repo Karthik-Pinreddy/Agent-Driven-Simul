@@ -96,6 +96,9 @@ ANALYSIS_SCHEMA = {
                     "required": ["name", "provisioning", "reason", "capabilities", "evidence"],
                     "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 120},
                                    "provisioning": {"enum": ["local", "emulated", "external", "mocked", "unknown"]},
+                                   "simulation": {"enum": ["mock", "real"],
+                                                  "description": "Platform-recorded team choice for an external service. Not a model output."},
+                                   "external_provisioning": {"const": "external"},
                                    "local_assessment": LOCAL_ASSESSMENT_SCHEMA,
                                    "reason": {"type": "string", "minLength": 1, "maxLength": 1500},
                                    "capabilities": {"type": "array", "minItems": 1, "maxItems": 32,
@@ -1073,6 +1076,9 @@ def team_requirements(component: dict) -> dict:
         if reason.startswith(_EXTERNAL_SERVICE_REASON):
             return True
         dependency = dependencies.get(requirement["dependency"]) if requirement.get("dependency") else None
+        if dependency is not None and dependency.get("simulation") == "record":
+            # Recording forwards the app's real credentials through WireMock; the team still supplies them.
+            return True
         return external_required(dependency) and is_external_service_input(name)
 
     return {name: item for name, item in requirements.items()
@@ -1257,13 +1263,16 @@ def empty_inputs(analysis: dict) -> dict:
         if versions:
             runtime_versions.append({"repository_id": component["repository_id"], "component_id": component["component_id"],
                                      "versions": versions})
-    return {"analysis_id": analysis["analysis_id"], "components": components, "setup": {"runtime_versions": runtime_versions}}
+    from platform.mock_policy import external_service_answers
+    return {"analysis_id": analysis["analysis_id"], "components": components,
+            "setup": {"runtime_versions": runtime_versions, "external_services": external_service_answers(analysis, None)}}
 
 
 def _save_runtime_versions(analysis: dict, submitted: dict, result: dict) -> list[dict]:
     setup = submitted.get("setup", {"runtime_versions": []})
-    if not isinstance(setup, dict) or set(setup) != {"runtime_versions"} or not isinstance(setup["runtime_versions"], list):
-        raise RunnerError("Setup inputs must contain a runtime_versions array.")
+    if (not isinstance(setup, dict) or not {"runtime_versions"} <= set(setup) <= {"runtime_versions", "external_services"}
+            or not isinstance(setup["runtime_versions"], list)):
+        raise RunnerError("Setup inputs must contain a runtime_versions array and an optional external_services array.")
     expected = {(component["repository_id"], component["component_id"]): component["versions"]
                 for component in result["setup"]["runtime_versions"]}
     constraints = {(component["repository_id"], component["component_id"]): runtime_requirements(component)
@@ -1455,6 +1464,9 @@ def save_input_values(analysis: dict, submitted: dict, previous: dict | None,
            for item in (previous or empty_inputs(analysis))["components"]}
     seen, errors, result = set(), [], empty_inputs(analysis)
     errors.extend(_save_runtime_versions(analysis, submitted, result))
+    from platform.mock_policy import validate_external_services
+    result["setup"]["external_services"] = validate_external_services(
+        analysis, (submitted.get("setup") or {}).get("external_services") if isinstance(submitted.get("setup"), dict) else None)
     output = {(item["repository_id"], item["component_id"]): item["values"] for item in result["components"]}
     form = {identity: set(values) for identity, values in output.items()}
     for component in submitted["components"]:

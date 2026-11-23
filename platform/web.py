@@ -317,6 +317,16 @@ def create_servers(controller: Controller, config: WebConfig, *, portal_port: in
                                                      self.headers.get("X-Filename", "attachment")), 201)
                 elif action == "logs" and self.command == "GET":
                     self.json_reply(controller.logs(user, session_id))
+                elif action == "containers" and self.command == "GET":
+                    self.json_reply(controller.live_containers(user, session_id))
+                elif action == "live-logs" and self.command == "POST":
+                    self.json_reply(controller.live_logs(user, session_id, self.json_body()))
+                elif action == "exec" and self.command == "POST":
+                    self.json_reply(controller.live_exec(user, session_id, self.json_body()))
+                elif action == "mock-requests" and self.command == "POST":
+                    self.json_reply(controller.live_mock_requests(user, session_id, self.json_body()))
+                elif action == "snapshot" and self.command == "POST":
+                    self.json_reply(controller.live_snapshot(user, session_id, self.json_body()), 201)
                 elif action == "report" and self.command == "GET":
                     self.reply(200, controller.report(user, session_id), "application/zip",
                                {"Content-Disposition": f'attachment; filename="sandbox-{session_id}.zip"'})

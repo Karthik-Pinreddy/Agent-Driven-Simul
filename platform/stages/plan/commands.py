@@ -70,6 +70,15 @@ def _command_port(command: list[str]) -> int | None:
     return command_port(command)
 
 
+def port_probe(current: object, port: int) -> dict:
+    """Point the readiness probe at the port the start command names, keeping an HTTP path the planner chose."""
+    first = current[0] if isinstance(current, list) and current and isinstance(current[0], dict) else {}
+    if first.get("probe") == "http":
+        return {"probe": "http", "port": port, "path": first.get("path", "/"), "status": first.get("status", []),
+                "timeout": first.get("timeout", 30)}
+    return {"probe": "tcp", "port": port, "timeout": 30}
+
+
 def _start_local_interface(profile: dict, analysis: dict, execution: dict[str, str]) -> None:
     """A localhost page and the service it calls share one container. Start the page.
 
@@ -111,7 +120,7 @@ def _start_local_interface(profile: dict, analysis: dict, execution: dict[str, s
             port = _command_port(command)
             if port is not None:
                 service["ports"] = [{"name": "web", "container_port": port, "protocol": "http"}]
-                service["readiness"] = [{"probe": "tcp", "port": port, "timeout": 30}]
+                service["readiness"] = [port_probe(service.get("readiness"), port)]
     _start_recorded_page(profile, analysis)
 
 
@@ -142,7 +151,7 @@ def _start_recorded_page(profile: dict, analysis: dict) -> None:
                 application["ports"] = [current[0]]
             else:
                 application["ports"] = [{"name": "http", "container_port": port, "protocol": "http"}]
-            application["readiness"] = [{"probe": "tcp", "port": port, "timeout": 30}]
+            application["readiness"] = [port_probe(application.get("readiness"), port)]
         elif any(isinstance(item, dict) and item.get("container_port") in child_ports for item in application.get("ports") or []):
             raise RunnerError("The plan publishes the localhost child port. "
                               + json.dumps({"component_id": component.get("component_id"),

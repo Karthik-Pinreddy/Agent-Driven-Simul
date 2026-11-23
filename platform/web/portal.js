@@ -65,13 +65,27 @@ function canRequestSetup(data) {
       value !== null && value !== undefined && !(typeof value === 'string' && !value.trim())))));
 }
 
+function projectBlockers(data) {
+  const found = [];
+  const seen = new Set();
+  const add = text => {
+    const value = typeof text === 'string' ? text.trim() : '';
+    if (value && !seen.has(value)) { seen.add(value); found.push(value); }
+  };
+  for (const item of data?.analysis?.blockers || []) add(item);
+  for (const item of data?.plan?.blockers || []) add(item);
+  if (['blocked', 'plan_failed'].includes(data?.state)) add(data.error);
+  if (data?.state === 'blocked' && !found.length) add('No specific blocker was reported. Analyze the sources again or use Resolve simulator setup.');
+  return found;
+}
+
 function projectStatus(data) {
   const statuses = {
-    analyzing: 'Analyzing the project.',
-    analyzed: 'Analysis complete.',
-    needs_inputs: 'Analysis complete. Add the required inputs.',
+    analyzing: 'Analyzing sources...',
+    analyzed: 'Source analysis complete.',
+    needs_inputs: 'Source analysis complete. Waiting for required inputs.',
     analysis_failed: 'Analysis failed.',
-    blocked: 'Setup is blocked. Review JSON 1.',
+    blocked: requiredInputsAvailable(data) ? 'Required team inputs are available; environment setup still has blockers.' : 'Setup is blocked. Review JSON 1.',
     planning: 'Generating the setup plan.',
     plan_ready: 'Setup plan is ready for review.',
     plan_failed: 'Setup plan failed.',
@@ -80,9 +94,14 @@ function projectStatus(data) {
     environment_prepared: 'Environment is ready.',
     environment_stopped: 'Environment stopped.'
   };
-  const text = statuses[data.state];
+  if (data.state === 'blocked' && (data.inputs?.components || []).some(component =>
+      Object.values(component.values || {}).length && Object.values(component.values || {}).every(value => value !== null && value !== undefined))) {
+    statuses.blocked = 'Inputs are saved. The model still reports setup blockers.';
+  }
+  let text = statuses[data.state];
   const failed = ['analysis_failed', 'plan_failed', 'setup_failed'].includes(data.state);
-  const detail = failed && data.error ? String(data.error) : '';
+  if (failed && data.error) text = String(data.error);
+  const detail = data.state === 'blocked' ? projectBlockers(data).join('\n') : '';
   return text ? {text, detail, error: failed || data.state === 'blocked'} : null;
 }
 
@@ -173,6 +192,7 @@ function resetIntake() {
   }
   for (const identity of ['findings-json', 'inputs-json']) element(identity).value = '';
   for (const identity of ['inputs-json', 'save-inputs', 'generate-plan', 'approve-plan', 'provision-project']) element(identity).disabled = true;
+  element('revise-plan').hidden = true;
   element('delete-environment').hidden = true;
   element('approve-plan').checked = false;
   element('analysis-progress').textContent = '';
@@ -240,6 +260,8 @@ function showProject(data, replaceInputs = true) {
   element('approve-plan').disabled = blocked || !runtimeInputsComplete(data) || !data.plan || busy || inputsDirty || environmentCreated;
   element('provision-project').disabled = true;
   element('delete-environment').hidden = !['environment_stopped', 'setup_failed'].includes(data.state);
+  element('revise-plan').hidden = data.state !== 'setup_failed';
+  element('revise-plan').disabled = busy || inputsDirty || data.state !== 'setup_failed';
   const summary = element('plan-summary');
   summary.replaceChildren();
   if (data.plan) {
@@ -349,6 +371,11 @@ element('generate-plan').addEventListener('click', () => action(async () => {
   if (!project || inputsDirty) throw new Error('Submit your current inputs first.');
   showProject(await post(`/api/projects/${project.project_id}/plan`, {revision: project.revision}));
 }));
+element('revise-plan').addEventListener('click', () => action(async () => {
+  if (!project || project.state !== 'setup_failed') throw new Error('Only a failed environment creation can be revised from its log.');
+  showProject(await post(`/api/projects/${project.project_id}/plan`, {revision: project.revision, revise_from_failure: true}));
+  message('The setup agent is revising the plan from the retained failure log. Review and approve the new plan before creating the environment again.');
+}));
 element('approve-plan').addEventListener('change', () => {
   element('provision-project').disabled = !project?.plan || !runtimeInputsComplete(project) || setupIsBlocked(project) || inputsDirty || environmentCreated || !element('approve-plan').checked;
 });
@@ -394,6 +421,132 @@ function button(parent, text, handler) {
   node.addEventListener('click', () => action(handler));
   parent.appendChild(node);
 }
+let rca = {session: null, containers: [], inspectors: [], since: '', timer: null};
+
+function rcaSelected() {
+  const alias = element('rca-container').value;
+  return rca.containers.find(item => item.alias === alias) || null;
+}
+
+function rcaRenderControls() {
+  const selected = rcaSelected();
+  const inspector = selected ? rca.inspectors.find(item => item.alias === selected.alias) : null;
+  element('rca-query-form').hidden = !inspector;
+  element('rca-journal').hidden = !(selected && selected.kind === 'mock');
+  if (inspector) {
+    element('rca-query-label').textContent = inspector.label;
+    element('rca-snapshot').hidden = !inspector.snapshot;
+  }
+}
+
+async function rcaPollLogs() {
+  const selected = rcaSelected();
+  if (!rca.session || !selected || !element('rca-follow').checked) return;
+  try {
+    const data = await post(`/api/sessions/${rca.session}/live-logs`, {container: selected.alias, since: rca.since || null, tail: rca.since ? 2000 : 400});
+    const pane = element('rca-logs');
+    if (!rca.since) pane.textContent = '';
+    if (data.text) {
+      pane.textContent += data.text.endsWith('\n') ? data.text : data.text + '\n';
+      pane.scrollTop = pane.scrollHeight;
+    }
+    if (data.next_since) rca.since = data.next_since;
+  } catch (error) {
+    element('rca-logs').textContent += `\n[log follow stopped: ${error.message}]\n`;
+    element('rca-follow').checked = false;
+  }
+}
+
+function rcaStopFollowing() {
+  if (rca.timer) clearInterval(rca.timer);
+  rca.timer = null;
+}
+
+async function showRca(id) {
+  rcaStopFollowing();
+  rca = {session: id, containers: [], inspectors: [], since: '', timer: null};
+  element('rca-panel').hidden = false;
+  element('rca-session').textContent = `Session ${id}`;
+  element('rca-output').textContent = '';
+  element('rca-logs').textContent = 'Loading…';
+  const data = await request(`/api/sessions/${id}/containers`);
+  rca.containers = data.containers;
+  rca.inspectors = data.inspectors;
+  const select = element('rca-container');
+  select.replaceChildren();
+  for (const container of data.containers) {
+    const option = document.createElement('option');
+    option.value = container.alias;
+    option.textContent = `${container.alias} (${container.kind}) — ${container.image}`;
+    select.appendChild(option);
+  }
+  rcaRenderControls();
+  await rcaPollLogs();
+  rca.timer = setInterval(() => { rcaPollLogs(); }, 2500);
+  element('rca-panel').scrollIntoView({behavior: 'smooth'});
+}
+
+function parseCommand(text) {
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error('Enter a command.');
+  if (trimmed.startsWith('[')) {
+    const parsed = JSON.parse(trimmed);
+    if (!Array.isArray(parsed) || !parsed.every(item => typeof item === 'string')) throw new Error('Use a JSON array of strings.');
+    return parsed;
+  }
+  return trimmed.split(/\s+/);
+}
+
+function showRcaOutput(result) {
+  const lines = [];
+  if (result.argv) lines.push(`$ ${result.argv.join(' ')}  (exit ${result.exit_code}, ${result.seconds}s)`);
+  if (result.inspector) lines.unshift(`${result.inspector} on ${result.container}`);
+  if (result.output !== undefined) lines.push(result.output || '(no output)');
+  if (result.requests) {
+    lines.push(`${result.count} request(s) recorded by ${result.container} (newest first):`);
+    for (const item of result.requests) {
+      lines.push(`${item.at ? new Date(item.at).toISOString() : ''} ${item.method} ${item.url} -> ${item.status}${item.matched ? '' : ' (UNMATCHED)'}${item.stub ? ' [' + item.stub + ']' : ''}`);
+      if (item.body) lines.push('  ' + item.body.replace(/\n/g, '\n  '));
+    }
+  }
+  if (result.file) lines.push(`Snapshot written to ${result.file} (${result.bytes} bytes). ${result.note}`);
+  element('rca-output').textContent = lines.join('\n');
+}
+
+element('rca-container').addEventListener('change', () => { rca.since = ''; element('rca-logs').textContent = ''; rcaRenderControls(); action(rcaPollLogs); });
+element('rca-follow').addEventListener('change', () => { if (element('rca-follow').checked) action(rcaPollLogs); });
+element('rca-exec-form').addEventListener('submit', event => {
+  event.preventDefault();
+  action(async () => {
+    const selected = rcaSelected();
+    if (!selected) throw new Error('Select a container.');
+    showRcaOutput(await post(`/api/sessions/${rca.session}/exec`, {container: selected.alias, argv: parseCommand(element('rca-command').value)}));
+  });
+});
+element('rca-query-form').addEventListener('submit', event => {
+  event.preventDefault();
+  action(async () => {
+    const selected = rcaSelected();
+    if (!selected) throw new Error('Select a container.');
+    showRcaOutput(await post(`/api/sessions/${rca.session}/exec`, {container: selected.alias, query: element('rca-query').value}));
+  });
+});
+element('rca-snapshot').addEventListener('click', () => {
+  action(async () => {
+    const selected = rcaSelected();
+    if (!selected) throw new Error('Select a container.');
+    showRcaOutput(await post(`/api/sessions/${rca.session}/snapshot`, {container: selected.alias}));
+    message('Snapshot saved into the session report.');
+  });
+});
+element('rca-journal').addEventListener('click', () => {
+  action(async () => {
+    const selected = rcaSelected();
+    if (!selected) throw new Error('Select a container.');
+    showRcaOutput(await post(`/api/sessions/${rca.session}/mock-requests`, {container: selected.alias, limit: 200}));
+  });
+});
+
 async function showEvidence(id) {
   selectedSession = id;
   element('evidence-panel').hidden = false;
@@ -407,6 +560,10 @@ async function refresh() {
   refreshing = true;
   try {
     const sessions = await request('/api/sessions');
+    if (rca.session && !sessions.some(item => item.session_id === rca.session && item.state === 'ready')) {
+      rcaStopFollowing();
+      element('rca-follow').checked = false;
+    }
     sessions.sort((left, right) => (left.created_at || 0) - (right.created_at || 0) || left.session_id.localeCompare(right.session_id));
     const revision = JSON.stringify(sessions.map(({heartbeat_at, ...session}) => session));
     if (revision === sessionRevision) return;
@@ -431,6 +588,7 @@ async function refresh() {
       for (const limitation of session.limitations || []) paragraph(card, `Limitation: ${limitation}`, 'warning');
       for (const service of session.services || []) paragraph(card, `${service.name}: ${service.fidelity}`);
       if (session.state === 'ready') {
+        button(card, 'Root-cause tools', async () => { await showRca(session.session_id); });
         session.endpoints.forEach((endpoint, index) => {
           button(card, `Open ${endpoint.application} / ${endpoint.name}`, async () => {
             const tab = window.open('about:blank', '_blank');

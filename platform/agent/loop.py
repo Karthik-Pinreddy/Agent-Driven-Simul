@@ -3,72 +3,17 @@
 import copy
 import hashlib
 import json
-import math
-import os
-import random
 import re
 import threading
 import time
-from dataclasses import dataclass, field
-from datetime import timezone
-from email.utils import parsedate_to_datetime
-from fnmatch import fnmatchcase
-from pathlib import PurePosixPath
-from urllib.parse import urlsplit
 
-from detect_secrets.core.scan import scan_line
-from detect_secrets.plugins.high_entropy_strings import HighEntropyStringsPlugin
-from detect_secrets.settings import default_settings, get_plugins
-from dotenv import dotenv_values
-from openai import APIConnectionError, APIStatusError, APITimeoutError, AzureOpenAI, OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 
-from platform import ROOT
-from platform.compatibility import DEFAULT_DOCUMENTATION_HOSTS, documentation_host, fetch_documentation
-from platform.discovery import is_environment_template
+from platform.compatibility import DEFAULT_DOCUMENTATION_HOSTS
 from platform.errors import ReviewError, RunnerError
 from platform.operation_heartbeat import OperationHeartbeat
-from platform.project_inputs import ANALYSIS_SCHEMA, REQUIREMENT_SCHEMA, external_required, runtime_requirements, source_directories, strict_json, unresolved_components, validate_analysis
-from platform.source_evidence import SourceEvidence
-
-_SCAN_LOCK = threading.Lock()
-_SOURCE_BATCH_BYTES = 16000
-_SOURCE_LINE_BYTES = 8000
-_CHECKPOINT_SOURCE_BYTES = 48000
-_CHECKPOINT_SCHEMA = {
-    "type": "object", "additionalProperties": False, "required": ["repositories", "unresolved"],
-    "properties": {
-        "repositories": {"type": "array", "minItems": 1, "maxItems": 10000, "items": {
-            "type": "object", "additionalProperties": False, "required": ["repository_id", "notes", "evidence"],
-            "properties": {
-                "repository_id": {"type": "string"}, "notes": {"type": "string", "maxLength": 4000},
-                "evidence": {"type": "array", "maxItems": 16, "items": {
-                    "type": "object", "additionalProperties": False, "required": ["path", "line"],
-                    "properties": {"path": {"type": "string"}, "line": {"type": "integer"}}}}}}},
-        "unresolved": {"type": "string", "maxLength": 4000}},
-}
-_DEPENDENCY_PROVIDERS = {"local": "platform", "emulated": "platform", "mocked": "platform", "external": "team"}
-_SOURCE_HINTS = (
-    ("requirements*.txt", "requirements*.in", "pyproject.toml", "setup.py", "setup.cfg", "pipfile",
-     "package.json", "pnpm-workspace.yaml", "*.csproj", "*.fsproj", "*.vbproj", "*.sln", "*.slnx",
-     "directory.*.props", "nuget.config", "pom.xml", "build.gradle*", "settings.gradle*", "gradle.properties",
-     "go.mod", "cargo.toml", "gemfile", "composer.json", "mix.exs", "pubspec.yaml"),
-    (".python-version", ".node-version", ".nvmrc", ".tool-versions", "global.json", "runtime.txt", "dockerfile*",
-     "*.dockerfile", "containerfile*", "compose*.y*ml", "docker-compose*.y*ml", "makefile", "procfile*",
-     "start.*", "startup.*", "entrypoint.*", "run.*", "host.json", "function.json", "serverless.y*ml",
-     "template.y*ml", "app.y*ml", "azure.yaml", "firebase.json", "*.tf", "*.bicep"),
-    (".env.example", ".env.sample", ".env.template", "*.env.example", "*.env.sample", "*.env.template",
-     "config.*", "settings.*", "*_config.*", "*_settings.*", "*.config.*", "appsettings*.json",
-    "application*.properties", "application*.y*ml", "local.settings.json", "launch.json"),
-    ("readme", "readme.*"),
-    ("main.*", "__main__.py", "app.*", "server.*", "program.cs", "index.js", "index.ts", "index.mjs", "index.cjs",
-     "function_app.py", "lambda_function.py", "handler.*"),
-    ("*client*", "*connection*", "*database*", "*storage*", "*queue*", "*auth*", "*messaging*"),
-    ("*.lock", "pipfile.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "packages.lock.json",
-     "gradle.lockfile", "go.sum"),
-)
-_DEFERRED_SOURCE_DIRS = frozenset({"test", "tests", "__tests__", "fixtures", "assets", "static", "public",
-                                  "node_modules", "vendor", ".venv", "venv", ".git", "__pycache__", "dist",
-                                  "build", "out", "coverage", ".next", "target"})
+from platform.project_inputs import ANALYSIS_SCHEMA, runtime_requirements, strict_json, unresolved_components, validate_analysis
+from platform.agent._common import _SOURCE_BATCH_BYTES, _CHECKPOINT_SOURCE_BYTES
 
 from platform.agent.instructions import INSTRUCTIONS
 from platform.agent.settings import AgentSettings, _sanitize, _json_text, _source_priority
@@ -248,6 +193,7 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
     used_tokens = 0
     correction_base = None
     correction_components = None
+    correction_started = None
     unstructured_responses = 0
     invalid_finalizations = 0
     last_validation_error = None
@@ -409,6 +355,8 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
                                                         "Change only the fields named by the validation error. A function parameter is not a setup input. "
                                                         "Read the relevant source if evidence is missing. Do not resubmit an unchanged rejected result.")
                         if isinstance(error, ReviewError) and planning is None and error.findings is not None and error.component_ids:
+                            if correction_started is None:
+                                correction_started = invalid_finalizations
                             correction_base = _analysis_payload(error.findings)
                             correction_components = error.component_ids
                             definitions[-1] = {"type": "function", "function": {"name": final_name,
@@ -433,8 +381,10 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
                                                     "the fields named by the validation error corrected. Copy repository_id and directory unchanged. "
                                                     "Other components are retained automatically. Do not resubmit an unchanged rejected result.")
                         invalid_limit = getattr(settings, "max_invalid_finalizations", None)
-                        if planning is None and invalid_limit is None:
-                            invalid_limit = 2
+                        if planning is None and invalid_limit is None and correction_started is not None:
+                            # The default budget has no fixed cutoff for schema rejections; a component
+                            # correction against the files gets one round.
+                            invalid_limit = correction_started + 1
                         if invalid_limit is not None and invalid_finalizations >= invalid_limit:
                             if planning is None and getattr(settings, "max_invalid_finalizations", None) is None:
                                 raise RunnerError("The analysis was corrected once and still contradicted the files. No findings were saved. "

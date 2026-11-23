@@ -86,6 +86,8 @@ def inspect_source(path: str, content: bytes) -> SourceInspection:
         return SourceInspection(_placeholders(lines))
     if name.endswith((".java", ".kt", ".kts")):
         return SourceInspection(_combine(_annotated_values(lines), _runtime_calls(lines)))
+    if name.endswith(".cs"):
+        return SourceInspection(_runtime_calls(lines, path=path), _dotnet_configuration(lines))
     if path.endswith(".json"):
         return SourceInspection(_json_environment(path, content, lines))
     return SourceInspection(_runtime_calls(lines, path=path))
@@ -589,6 +591,28 @@ def _placeholders(lines: list[str]) -> dict[str, SettingFact]:
         for match in _PLACEHOLDER.finditer(line):
             _add(found, match.group("name"), [number], match.group("default") is not None)
     return found
+
+
+_DOTNET_CONFIGURATION = re.compile(
+    r"""(?:Configuration|_configuration|config|_config|builder\.Configuration|Configuration\.GetSection\([^)]*\))\s*\[\s*"(?P<index>[^"\n]{1,160})"\s*\]"""
+    r"""|\bGetConnectionString\(\s*"(?P<connection>[^"\n]{1,120})"\s*\)"""
+    r"""|\bGetValue<[^>]+>\(\s*"(?P<typed>[^"\n]{1,160})"\s*(?:,|\))""")
+
+
+def _dotnet_configuration(lines: list[str]) -> tuple[ConfigurationFact, ...]:
+    """IConfiguration reads in C# name appsettings keys. The key spelling is kept as written."""
+    found: list[ConfigurationFact] = []
+    seen = set()
+    for number, line in enumerate(lines, 1):
+        if _is_comment(line):
+            continue
+        for match in _DOTNET_CONFIGURATION.finditer(line):
+            key = match.group("index") or match.group("typed") or ("ConnectionStrings:" + match.group("connection"))
+            if key in seen or len(found) >= _CONFIGURATION_LIMIT:
+                continue
+            seen.add(key)
+            found.append(ConfigurationFact(key, number))
+    return tuple(found)
 
 
 def _annotated_values(lines: list[str]) -> dict[str, SettingFact]:

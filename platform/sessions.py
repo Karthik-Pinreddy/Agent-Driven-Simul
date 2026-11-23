@@ -265,6 +265,9 @@ def start_session(*, source: Path, profile: ProjectProfile, approval: str, repor
             result.update(state="setup_failure", detail=f"Session supervision failed: {monitor_error}")
         if environment:
             result["cleanup_errors"] = environment.cleanup_errors
+            recordings = directory / "recordings"
+            if recordings.is_dir():
+                result["recordings"] = sorted(path.relative_to(directory).as_posix() for path in recordings.rglob("*.json"))
             if environment.containers or environment.networks or environment.images:
                 result["session_state"] = result["state"]
                 result.update(state="cleanup_failure", detail="Owned Docker resources remain. Inspect cleanup.json and use recover-session.")

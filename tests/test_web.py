@@ -219,6 +219,32 @@ class PortalTests(unittest.TestCase):
             self.assertNotIn("profile", json.loads(body))
             start.assert_not_called()
 
+    def test_root_cause_tools_are_owner_only_live_only_and_redacted(self) -> None:
+        session = self.make_session()
+        prefix = f"/api/sessions/{session['session_id']}"
+        self.controller.live_secrets[session["session_id"]] = ["synthetic-live-secret"]
+        containers = [{"name": "sandbox-runner-x-web-aaaaaa", "alias": "web", "image": "python:3.12-slim", "status": "Up", "kind": "application"}]
+        with patch("platform.live.session_containers", return_value=containers), patch("platform.live.available_inspectors", return_value=[]):
+            self.assertEqual(self.call("GET", prefix + "/containers", token=self.other_token)[0], 400)
+            status, _, body = self.call("GET", prefix + "/containers", token=self.token)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["containers"][0]["alias"], "web")
+        with patch("platform.live.container_logs", return_value={"container": "web", "text": "key=synthetic-live-secret\n", "truncated": False, "next_since": "", "retrieved_at": 1}):
+            status, _, body = self.call("POST", prefix + "/live-logs", {"container": "web"}, token=self.token)
+            self.assertEqual(status, 200, body)
+            self.assertNotIn(b"synthetic-live-secret", body)
+            self.assertIn(b"[redacted]", body)
+        with patch("platform.live.exec_command", return_value={"container": "web", "argv": ["ls"], "exit_code": 0, "output": "app.py\n", "seconds": 0.1}) as run:
+            status, _, body = self.call("POST", prefix + "/exec", {"container": "web", "argv": ["ls"]}, token=self.token)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(run.call_args.kwargs["user"], "alice")
+            self.assertEqual(self.call("POST", prefix + "/exec", {"container": "web", "argv": ["ls"], "extra": 1}, token=self.token)[0], 400)
+        trail = (self.root / "reports" / session["session_id"] / "rca-actions.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(json.loads(trail[0])["kind"], "exec")
+        stopped = self.make_session(state="stopped")
+        with patch("platform.live.session_containers", return_value=containers):
+            self.assertEqual(self.call("GET", f"/api/sessions/{stopped['session_id']}/containers", token=self.token)[0], 400)
+
     def test_human_evidence_attachment_and_download_survive_stop(self) -> None:
         session = self.make_session(state="stopped")
         prefix = f"/api/sessions/{session['session_id']}"

@@ -18,13 +18,14 @@ from platform.setup_policy import validate_setup_policy
 
 from platform.stages.plan.schema import PLAN_SCHEMA
 from platform.stages.plan.bindings import application_directories, _secret_name, _place_secret, _secret_variable, _fill_from_running_emulator, _sandbox_platform_setting, _named_local_bindings, _emulator_connection_value, _apply_emulator_connection, _link_dependency_setting, _matching_service, _bind_missing_local_dependencies, execution_targets
-from platform.stages.plan.commands import _writable_library_data, _command_port, _start_local_interface, _share_repository_application, _wire_run_addresses, _LOOPBACK_URL, _service_address, _unique_service_names, _place_certificate_files, _keep_service_addresses
+from platform.stages.plan.commands import _writable_library_data, _command_port, _start_local_interface, _share_repository_application, _wire_run_addresses, _LOOPBACK_URL, _service_address, _unique_service_names, _place_certificate_files, _keep_service_addresses, port_probe
 from platform.stages.plan.concerns import combined_source, _template, _references, _platform_value, restates_external_service, planning_concerns, names_only_a_parameter, dependency_blocks_plan, _mount_linked_libraries
 
 def validate_plan(value: dict, analysis: dict, repositories: dict[str, dict[str, bytes]]) -> dict:
     profile_in = value.get("profile")
     if isinstance(profile_in, dict):
         profile_in.pop("service_resources", None)
+        profile_in.pop("service_seeds", None)
     errors = list(Draft202012Validator(PLAN_SCHEMA).iter_errors(value))
     if errors:
         fields = set()
@@ -76,7 +77,11 @@ def validate_plan(value: dict, analysis: dict, repositories: dict[str, dict[str,
                           "Submit the applications when every requirement is supported, or submit a blocked plan with no applications.")
     if not value.get("blockers"):
         from platform.emulators import apply_platform_plan
+        from platform.mock_policy import apply_mock_plan
         apply_platform_plan(value, analysis)
+        apply_mock_plan(value, analysis, repositories)
+        from platform.mocks import validate_routes
+        value["mock_routes"] = validate_routes(value.get("mock_routes"))
         _unique_service_names(value)
     if value["blockers"]:
         details = value.get("blocker_details", [])
@@ -158,7 +163,7 @@ def validate_plan(value: dict, analysis: dict, repositories: dict[str, dict[str,
                 application["ports"] = [current[0]]
             else:
                 application["ports"] = [{"name": "http", "container_port": port, "protocol": "http"}]
-            application["readiness"] = [{"probe": "tcp", "port": port, "timeout": 30}]
+            application["readiness"] = [port_probe(application.get("readiness"), port)]
     from platform.facts.pack import library_data_error, missing_install_error, start_file_error, start_import_error
     for application in profile.get("applications") or []:
         if not isinstance(application, dict):
@@ -213,8 +218,20 @@ def validate_plan(value: dict, analysis: dict, repositories: dict[str, dict[str,
             item["depends_on"] = folded
     seen_inputs = set()
     input_bindings = []
+    config_file_bindings = []
+    from platform.config_overlay import locate_configuration_file
+    from platform.source_evidence import SourceEvidence
+    evidence = SourceEvidence(repositories) if repositories else None
     for name, component in components.items():
         for variable, requirement in team_requirements(component).items():
+            if (requirement["binding"] == "configuration" and not requirement.get("environment_override")
+                    and requirement.get("binding_supported") is not False):
+                path = locate_configuration_file(evidence, component["repository_id"], component, variable) if evidence else None
+                if path is not None:
+                    config_file_bindings.append({"repository_id": component["repository_id"], "component_id": name,
+                                                 "variable": variable, "target": execution[name],
+                                                 "path": f"repositories/{component['repository_id']}/{path}", "key": variable})
+                    continue
             environment_name = requirement.get("environment_override", {}).get("name", variable)
             destination_key = (execution[name], environment_name)
             if destination_key in seen_inputs:
@@ -223,6 +240,8 @@ def validate_plan(value: dict, analysis: dict, repositories: dict[str, dict[str,
             input_bindings.append({"repository_id": component["repository_id"], "component_id": name,
                                    "variable": variable, "target": execution[name], "environment_variable": environment_name})
     result["input_bindings"] = input_bindings
+    result["config_file_bindings"] = config_file_bindings
+    overlaid = {(item["component_id"], item["variable"]) for item in config_file_bindings}
     owned_destinations = {(binding["target"], binding["environment_variable"])
                           for binding in result["input_bindings"] + result["platform_bindings"]}
     owned_destinations.update((binding["target"], binding["environment_variable"])
@@ -257,15 +276,21 @@ def validate_plan(value: dict, analysis: dict, repositories: dict[str, dict[str,
         team_requirements(component)
         if any(dependency_blocks_plan(component, dependency) for dependency in component["dependencies"]):
             raise RunnerError("Resolve unknown or unassessed dependencies in the findings before approving a setup plan.")
-        if any(requirement["required"] and (requirement.get("binding_supported") is False or
-               requirement["binding"] == "configuration" and not requirement.get("environment_override"))
-               for requirement in component["input_requirements"].values()):
-            raise RunnerError("Unsupported required configuration bindings cannot be cleared by a setup plan.")
+        unsupported = [variable for variable, requirement in component["input_requirements"].items()
+                       if requirement["required"] and (requirement.get("binding_supported") is False or
+                       requirement["binding"] == "configuration" and not requirement.get("environment_override"))
+                       and (component["component_id"], variable) not in overlaid]
+        if unsupported:
+            raise RunnerError("Unsupported required configuration bindings cannot be cleared by a setup plan. "
+                              + json.dumps({"component_id": component["component_id"], "settings": unsupported,
+                                            "reason": "No uploaded JSON, properties, .env, or flat YAML file declares these keys, and the source shows no environment override."}))
     _bind_missing_local_dependencies(result, analysis, execution)
     _mount_linked_libraries(profile, analysis, repositories)
     _wire_run_addresses(profile, analysis, repositories)
     from platform.service_resources import service_resources
     profile["service_resources"] = service_resources(analysis, repositories)
+    profile["service_seeds"] = _service_seeds(value.get("service_seeds"), profile, repositories)
+    result["service_seeds"] = [{key: item[key] for key in ("service", "path", "database", "collection") if key in item} for item in profile["service_seeds"]]
     _unique_service_names(result)
     parsed = ProjectProfile.parse(profile)
     targets = {item.name: item for item in (*parsed.applications, *parsed.services)}
@@ -485,7 +510,7 @@ def validate_plan(value: dict, analysis: dict, repositories: dict[str, dict[str,
             if chosen is not None:
                 binding["value"] = {"kind": "literal", "value": chosen}
                 preview = chosen
-        if input_value_error(preview, requirement):
+        if _platform_constraint_error(preview, requirement):
             if not filled_from_emulator:
                 del result["local_secrets"][secret_count:]
                 dropped_platform_settings.add(identity)
@@ -551,7 +576,7 @@ def validate_plan(value: dict, analysis: dict, repositories: dict[str, dict[str,
                 present = reference in target.depends_on
             elif reference is None:
                 if kind == "image":
-                    present = bool(target.image)
+                    present = bool(target.image or getattr(target, "build_image", None))
                 elif kind == "start":
                     present = bool(getattr(target, "start", None) or getattr(target, "command", None))
                 elif kind == "network":
@@ -567,6 +592,48 @@ def validate_plan(value: dict, analysis: dict, repositories: dict[str, dict[str,
     if missing:
         raise RunnerError("The plan references files that are not in the imported source: " + ", ".join(missing)
                           + ". Use a path only when that file is in the upload. Install named packages directly when no requirements file exists.")
+    return result
+
+
+def _service_seeds(seeds: object, profile: dict, repositories: dict[str, dict[str, bytes]]) -> list[dict]:
+    """Fixture files the plan loads into emulated services. Each file must be in the upload and have a loader."""
+    from platform.service_resources import SEED_MAX_BYTES, seed_loader
+    if not seeds:
+        return []
+    if not isinstance(seeds, list):
+        raise RunnerError("service_seeds must be an array.")
+    emulated = {}
+    for service in profile.get("services") or []:
+        if isinstance(service, dict) and service.get("fidelity") == "emulated":
+            name = str(service.get("name") or "")
+            emulated[name.removeprefix("emu-")] = name
+    result = []
+    for seed in seeds:
+        if not isinstance(seed, dict) or not {"service", "path"} <= set(seed) or set(seed) - {"service", "path", "database", "collection", "target"}:
+            raise RunnerError("Each service seed needs service and path, with optional database and collection.")
+        service_id, path = str(seed["service"]), str(seed["path"])
+        target = emulated.get(service_id)
+        if target is None:
+            raise RunnerError("A service seed must name an emulated service that this plan starts. "
+                              + json.dumps({"service": service_id, "emulated_services": sorted(emulated)}))
+        if seed_loader(service_id, path) is None:
+            raise RunnerError(f"The platform has no loader for a {path.rsplit('.', 1)[-1] if '.' in path else ''} fixture in {service_id}. "
+                              "Supported: SQL for postgres/mysql/mssql, json/ndjson/js for mongo, redis command files, cql, cypher, RabbitMQ definitions, Elasticsearch _bulk ndjson.")
+        full = next((f"repositories/{repository}/{path}" for repository, files in repositories.items() if path in files), None)
+        if full is None:
+            candidates = [f"repositories/{repository}/{candidate}" for repository, files in repositories.items()
+                          for candidate in files if candidate.endswith("/" + path)]
+            full = candidates[0] if len(candidates) == 1 else None
+        if full is None:
+            raise RunnerError(f"The seed file {path} is not in the imported source. Use an uploaded fixture path; do not invent data.")
+        repository = full.split("/", 2)[1]
+        if len(repositories[repository][full.split("/", 2)[2]]) > SEED_MAX_BYTES:
+            raise RunnerError(f"The seed file {path} exceeds the 8 MiB fixture limit.")
+        entry = {"service": service_id, "path": full, "target": target}
+        for key in ("database", "collection"):
+            if seed.get(key):
+                entry[key] = str(seed[key])
+        result.append(entry)
     return result
 
 
@@ -605,6 +672,30 @@ def bind_profile(plan: dict, project: dict, owner: str, secrets: SecretBox,
             continue
         field = "runtime_environment" if binding["target"] in applications else "environment"
         targets[binding["target"]].setdefault(field, {})[binding["environment_variable"]] = encoded
+    overlays = []
+    for binding in plan.get("config_file_bindings") or []:
+        requirement = team_requirements(findings[binding["component_id"]]).get(binding["variable"], {})
+        value, owner_identity = shared_setting_value(project["analysis"], project["inputs"], binding["repository_id"], binding["variable"], requirement)
+        if value is None:
+            continue
+        sensitive = isinstance(value, dict) and set(value) == {"ciphertext"}
+        if sensitive:
+            scope = ":".join((owner, project["project_id"], project["analysis"]["analysis_id"], *owner_identity, binding["variable"]))
+            value = secrets.open(scope, value)
+        encoded = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"), allow_nan=False)
+        overlays.append({"target": binding["target"], "path": binding["path"], "key": binding["key"],
+                         "value": encoded, "sensitive": sensitive or bool(requirement.get("sensitive"))})
+    if overlays:
+        profile["config_overlays"] = overlays
+    from platform.mock_policy import mock_mapping_files, recording_options
+    mappings = mock_mapping_files(plan, repositories)
+    if mappings:
+        profile["mock_mappings"] = mappings
+    for service_name, options in recording_options(plan, project.get("inputs")).items():
+        for service in profile.get("services") or []:
+            if isinstance(service, dict) and service.get("name") == service_name:
+                environment = service.setdefault("environment", {})
+                environment["WIREMOCK_OPTIONS"] = (environment.get("WIREMOCK_OPTIONS", "") + " " + options).strip()
     credentials = {}
     for credential in plan["local_secrets"]:
         scope = ":".join((owner, project["project_id"], plan["plan_id"], credential["name"]))
@@ -677,10 +768,14 @@ def plan_view(plan: dict | None) -> dict | None:
             "blocker_resolutions": plan.get("blocker_resolutions", []),
             "components": [{key: value for key, value in item.items() if key not in {"environment", "runtime_environment"}} for item in components],
             "input_bindings": plan["input_bindings"], "platform_bindings": plan.get("platform_bindings", []),
+            "config_file_bindings": plan.get("config_file_bindings", []),
+            "mock_bindings": plan.get("mock_bindings", []), "mock_routes": plan.get("mock_routes", []),
+            "mock_recordings": plan.get("mock_recordings", []),
             "dependency_bindings": plan.get("dependency_bindings", []), "generated_files": plan["generated_files"],
             "local_credentials": [{"name": item["name"], "targets": item["targets"]} for item in plan["local_secrets"]],
             "runtime_network": profile.get("runtime_network", {"mode": "offline"}),
             "resources": {"memory_mb": ProjectProfile.parse(profile).total_memory_mb,
                           "cpus": ProjectProfile.parse(profile).total_cpus},
             "service_resources": profile.get("service_resources", []),
+            "service_seeds": profile.get("service_seeds", []),
             "limitations": profile.get("review", {}).get("limitations", [])}

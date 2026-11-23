@@ -369,6 +369,48 @@ def _python_clients_using_variable(text: str, variable: str, quoted: re.Pattern)
             hits.append(present[0])
         elif len(named) == 1:
             hits.append(named[0])
+    hits.extend(_module_clients_using_variable(tree, lines, variable, quoted))
+    return hits
+
+
+def _module_clients_using_variable(tree, lines: list[str], variable: str, quoted: re.Pattern) -> list[str]:
+    """Module-level reads count when the same statement, or a name it assigns, reaches one client."""
+    import ast
+    from platform.stages.services.match import service_ids_in_text
+
+    def segment(node) -> str:
+        return "\n".join(lines[node.lineno - 1:getattr(node, "end_lineno", node.lineno)])
+
+    def single_client(text: str) -> str | None:
+        present = service_ids_in_text(text)
+        named = [item for item in present if _name_identifies_service(variable, item)]
+        if len(present) == 1:
+            return present[0]
+        return named[0] if len(named) == 1 else None
+
+    hits, aliases = [], set()
+    statements = [node for node in tree.body
+                  if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom))]
+    for node in statements:
+        text = segment(node)
+        if not quoted.search(text):
+            continue
+        client = single_client(text)
+        if client:
+            hits.append(client)
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            aliases.update(target.id for target in targets if isinstance(target, ast.Name))
+    for node in statements:
+        if not aliases:
+            break
+        loads = {child.id for child in ast.walk(node) if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load)}
+        if not loads & aliases:
+            continue
+        client = single_client(segment(node))
+        if client:
+            hits.append(client)
     return hits
 
 

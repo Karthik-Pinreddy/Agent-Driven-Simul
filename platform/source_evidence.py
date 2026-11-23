@@ -249,6 +249,9 @@ class SourceEvidence:
                     owner = self._owner_for_read(components, reachable, importers, outside[0])
                     if owner is None or owner is component:
                         continue
+                    if outside[0] not in reachable[id(owner)]:
+                        self._cover_read(owner, importers, outside[0])
+                        reachable[id(owner)] = self.component_reachable(owner)
                     dest = owner.setdefault("input_requirements", {})
                     if variable not in dest and len(dest) < _INPUT_LIMIT:
                         dest[variable] = requirement
@@ -273,6 +276,15 @@ class SourceEvidence:
         scored = [(max(_path_score(item, candidate) for candidate in candidates), item) for item in components]
         best = max(scored, key=lambda item: item[0])
         return best[1] if best[0] > 0 else None
+
+    @staticmethod
+    def _cover_read(owner: dict, importers: dict[str, list[str]], path: str) -> None:
+        """The owner's program must reach the file it was given; its importer in the same part of the upload is the way in."""
+        candidates = importers.get(path) or [path]
+        entry = max(candidates, key=lambda candidate: _path_score(owner, candidate))
+        entrypoints = owner.setdefault("entrypoints", [])
+        if entry not in entrypoints:
+            entrypoints.append(entry)
 
     def summary(self, repository: str, paths) -> list[dict]:
         result = []

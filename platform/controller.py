@@ -22,6 +22,7 @@ from platform.errors import RunnerError
 from platform.profile import ProjectProfile
 from platform.emulators import assign_emulators, stabilize_questions
 from platform.findings_view import findings_view
+from platform.mock_policy import apply_mock_policy, external_service_answers
 from platform.plan_proof import require_supported_plan
 from platform.project_inputs import SECRET_MARKER, SecretBox, empty_inputs, external_required, local_process_messages, protect_input_values, public_inputs, require_start_settings, runtime_answers, runtime_requirements, runtime_version_error, save_input_values, shared_runtime_answer, shared_setting_value, strict_json, team_requirements, unresolved_components, with_runtime_versions
 from platform.project_plan import application_directories, bind_profile, combined_source, plan_digest, plan_view, planning_concerns, restates_external_service, already_emulated, names_unassessed_dependency, names_only_a_parameter, validate_plan
@@ -72,6 +73,7 @@ class Controller:
         self.git_hosts = git_hosts
         self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sandbox-session")
         self.futures: dict[str, Future] = {}
+        self.live_secrets: dict[str, list[str]] = {}
         self.lock = threading.Lock()
         self.submissions = threading.BoundedSemaphore(workers)
         self.evidence_lock = threading.Lock()
@@ -128,6 +130,7 @@ class Controller:
             except RunnerError:
                 pass
             assign_emulators(revised, files)
+            apply_mock_policy(revised, project.get("inputs"))
             require_start_settings(revised, files)
             if revised != project["analysis"]:
                 carried = self._carry_project_inputs(user, project, revised)
@@ -170,7 +173,8 @@ class Controller:
                 constraints = runtime_requirements(findings[component["component_id"]])
                 component["versions"] = {name: shared_runtime_answer(view["analysis"], view["inputs"], component["repository_id"], name, constraints[name])
                                          for name in component["versions"]}
-            view["inputs"] = public_inputs(inputs) if inputs["components"] or inputs["setup"]["runtime_versions"] or view["inputs"] is not None else None
+            inputs["setup"]["external_services"] = external_service_answers(view["analysis"], view["inputs"])
+            view["inputs"] = public_inputs(inputs) if inputs["components"] or inputs["setup"]["runtime_versions"] or inputs["setup"]["external_services"] or view["inputs"] is not None else None
         elif view["inputs"] is not None:
             view["inputs"] = public_inputs(view["inputs"])
         view["plan"] = plan_view(view["plan"])
@@ -222,7 +226,6 @@ class Controller:
     def analyze_project(self, user: str, project_id: str, data: dict) -> dict:
         if set(data) != {"revision"}:
             raise RunnerError("Analysis requires the current project revision.")
-        settings = AgentSettings.load()
         project = self.projects.get(project_id, user)
         current = {item["repository_id"]: item["source_digest"] for item in project["repositories"]}
         saved = (project.get("analysis") or {}).get("source_revisions")
@@ -230,6 +233,7 @@ class Controller:
             return self._project_view(project)
         if project["state"] in {"analyzing", "planning", "provisioning"}:
             raise RunnerError("This project already has an operation in progress.")
+        settings = AgentSettings.load()
         if not self.agent_slots.acquire(blocking=False):
             raise RunnerError("The analysis workers are busy. Retry when an active analysis finishes.")
         try:
@@ -252,6 +256,7 @@ class Controller:
             result = analyze(repositories, self.shutdown, revision.progress, settings)
             apply_source_versions(result, repositories)
             stabilize_questions(result, repositories)
+            apply_mock_policy(result, project.get("inputs"))
             result.update(analysis_id=uuid.uuid4().hex, project_id=identity,
                           source_revisions={item["repository_id"]: item["source_digest"] for item in project["repositories"]})
             if result["blockers"]:
@@ -289,6 +294,15 @@ class Controller:
         findings = with_runtime_versions(analysis, stored_inputs)
         findings.pop("_resolution_plan", None)
         findings["setup_concerns"] = planning_concerns(findings, repositories)
+        failure = analysis.pop("provisioning_failure", None)
+        findings.pop("provisioning_failure", None)
+        if failure:
+            # The previous approved plan failed while running. The planner must address the retained log, not repeat the plan.
+            lines = [f"Environment creation failed with the previous plan: {failure.get('detail', '')}"]
+            for item in failure.get("logs") or []:
+                lines.append(f"[{item.get('log')}] {item.get('tail', '')}")
+            findings["setup_concerns"].append("\n".join(lines)[:6000])
+            findings["previous_failure"] = failure
         source_blockers = list(analysis["blockers"]) if analysis.get("setup_blocker_details") else []
         from platform.service_resources import service_resources
         emulated = service_resources(analysis, repositories)
@@ -333,6 +347,8 @@ class Controller:
         result = empty_inputs(analysis)
         previous_analysis = project.get("analysis")
         previous_values = project.get("inputs")
+        if previous_values:
+            result["setup"]["external_services"] = external_service_answers(analysis, previous_values)
         if not previous_analysis or not previous_values:
             return result
         requirements = {(item["repository_id"], item["component_id"]): item["input_requirements"]
@@ -373,7 +389,9 @@ class Controller:
 
     @staticmethod
     def _missing_inputs(analysis: dict, inputs: dict) -> bool:
+        from platform.mock_policy import missing_upstreams
         return (Controller._missing_runtime_inputs(analysis, inputs)
+            or bool(missing_upstreams(analysis, inputs))
             or any(shared_setting_value(analysis, inputs, component["repository_id"], variable, requirement)[0] is None
                    for component in analysis["components"] for variable, requirement in team_requirements(component).items()))
 
@@ -383,24 +401,41 @@ class Controller:
         project = self.projects.get(project_id, user)
         if project["analysis"] is None or project["state"] in {"analyzing", "planning", "provisioning"}:
             raise RunnerError("Wait for a completed analysis before supplying inputs.")
-        values = save_input_values(project["analysis"], strict_json(data["inputs_json"]), project["inputs"],
-                                   self.input_secrets, user + ":" + project_id)
+        submitted = strict_json(data["inputs_json"])
         analysis = json.loads(json.dumps(project["analysis"]))
-        if runtime_answers(values) != runtime_answers(project["inputs"]):
+        # Apply the chosen mock/real modes first: they decide which settings the team is asked for.
+        setup = submitted.get("setup") if isinstance(submitted, dict) and isinstance(submitted.get("setup"), dict) else {}
+        chosen = {"setup": {"external_services": setup.get("external_services")}} if setup.get("external_services") is not None else project["inputs"]
+        modes_changed = apply_mock_policy(analysis, chosen)
+        if modes_changed:
+            # A mode switch changes the question list. Keep compatible saved answers and let the team fill new fields next.
+            from platform.mock_policy import validate_external_services
+            modes = validate_external_services(analysis, setup.get("external_services"))
+            values = self._carry_project_inputs(user, project, analysis)
+            values["setup"]["external_services"] = modes
+        else:
+            values = save_input_values(analysis, submitted, project["inputs"], self.input_secrets, user + ":" + project_id)
+        if runtime_answers(values) != runtime_answers(project["inputs"]) or modes_changed:
             analysis.pop("_resolution_plan", None)
             analysis.pop("resolution", None)
-        state = "blocked" if project["analysis"]["blockers"] else "inputs_saved"
+        state = "blocked" if analysis["blockers"] else "inputs_saved"
+        if state != "blocked" and self._missing_inputs(analysis, values):
+            state = "needs_inputs"
+        progress = ("Required inputs saved; setup blockers still need resolution. Credentials have not been authenticated." if state == "blocked"
+                    else "External service modes saved. Supply the values the real services need, then submit again." if state == "needs_inputs"
+                    else "Input format accepted. External credentials have not been authenticated.")
         return self._project_view(self.projects.update(project_id, user, data["revision"],
-            {"analysis": analysis, "inputs": values, "plan": None, "state": state, "error": None,
-             "progress": "Required inputs saved; setup blockers still need resolution. Credentials have not been authenticated."
-                         if state == "blocked" else "Input format accepted. External credentials have not been authenticated."}))
+            {"analysis": analysis, "inputs": values, "plan": None, "state": state, "error": None, "progress": progress}))
 
     def generate_project_plan(self, user: str, project_id: str, data: dict) -> dict:
-        if set(data) != {"revision"}:
+        if set(data) - {"revision", "revise_from_failure"} or "revision" not in data:
             raise RunnerError("Plan generation requires the current project revision.")
+        revise = bool(data.get("revise_from_failure"))
         project = self.projects.get(project_id, user)
         if project["state"] not in {"analyzed", "inputs_saved", "plan_ready", "setup_failed", "plan_failed", "environment_prepared", "blocked"}:
             raise RunnerError("Complete analysis and required inputs before generating a plan.")
+        if revise and project["state"] != "setup_failed":
+            raise RunnerError("A failure-driven revision needs a failed environment creation to learn from.")
         if not project["analysis"]:
             raise RunnerError("Complete source analysis before generating an environment plan.")
         stored = project["inputs"] or empty_inputs(project["analysis"])
@@ -409,21 +444,39 @@ class Controller:
         needs_review = bool(unresolved_components(project["analysis"]))
         values = stored if needs_review else save_input_values(project["analysis"], public_inputs(stored), project["inputs"],
                                                                self.input_secrets, user + ":" + project_id)
-        needs_resolution = bool(needs_review or project["analysis"]["blockers"] or not project["analysis"].get("_resolution_plan"))
+        needs_resolution = bool(needs_review or project["analysis"]["blockers"] or revise or not project["analysis"].get("_resolution_plan"))
         settings = AgentSettings.load() if needs_resolution else None
+        failure = self._failure_context(user, project) if revise else None
         if not self.agent_slots.acquire(blocking=False):
             raise RunnerError("The model workers are busy. Retry when an active operation finishes.")
         try:
             updated = self.projects.update(project_id, user, data["revision"],
                 {"state": "planning", "inputs": values, "plan": None, "error": None,
-                 "progress": "Resolving simulator setup from existing findings; saved inputs are retained."
+                 "progress": "Asking the setup agent to revise the plan from the retained failure log. You will review the new plan before anything runs."
+                             if revise else
+                             "Resolving simulator setup from existing findings; saved inputs are retained."
                              if needs_resolution else "Generating the project-specific setup."})
-            future = self.agent_executor.submit(self._generate_project_plan, user, updated, settings)
+            future = self.agent_executor.submit(self._generate_project_plan, user, updated, settings, failure)
             future.add_done_callback(lambda completed: self.agent_slots.release())
         except Exception:
             self.agent_slots.release()
             raise
         return self._project_view(updated)
+
+    def _failure_context(self, user: str, project: dict) -> dict:
+        """The retained failure detail and bounded, redacted log tails of the last session for this project."""
+        detail = str(project.get("error") or "Environment creation failed.")
+        sessions = [item for item in self.list_sessions(user)
+                    if (item.get("provenance") or {}).get("project_id") == project["project_id"] or item.get("source_id") == project["project_id"]]
+        excerpts = []
+        if sessions:
+            latest = max(sessions, key=lambda item: item.get("created_at") or 0)
+            record = Path(latest.get("record") or "")
+            if record.is_dir():
+                for path in sorted(record.glob("*.log"))[-4:]:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                    excerpts.append({"log": path.name, "tail": text[-1500:]})
+        return {"detail": detail[:2000], "logs": excerpts}
 
     def delete_environment(self, user: str, project_id: str) -> dict:
         project = self.projects.get(project_id, user)
@@ -462,7 +515,7 @@ class Controller:
             shutil.rmtree(record, ignore_errors=True)
         return session
 
-    def _generate_project_plan(self, user: str, project: dict, settings: AgentSettings | None = None) -> None:
+    def _generate_project_plan(self, user: str, project: dict, settings: AgentSettings | None = None, failure: dict | None = None) -> None:
         revision = _ProjectRevision(self.projects, user, project)
 
         try:
@@ -471,6 +524,7 @@ class Controller:
             original_id = analysis.get("analysis_id")
             apply_source_versions(analysis, repositories)
             assign_emulators(analysis, repositories)
+            apply_mock_policy(analysis, project["inputs"])
             from platform.source_evidence import SourceEvidence
             SourceEvidence(repositories)._move_settings_to_the_component_that_reads_them(analysis)
             if unresolved_components(analysis):
@@ -485,7 +539,9 @@ class Controller:
                      "progress": "The saved analysis did not record the file that starts a localhost process and the command written in that file. Analyze the sources again. The saved inputs are unchanged."})
                 return
             analysis.pop("_resolution_plan", None)
-            if analysis["blockers"] or not analysis.get("_resolution_plan"):
+            if failure is not None:
+                analysis["provisioning_failure"] = failure
+            if analysis["blockers"] or failure is not None or not analysis.get("_resolution_plan"):
                 resolved = self._resolve_setup(analysis, repositories, revision.progress, settings or AgentSettings.load(),
                                                stored_inputs=project["inputs"])
                 if resolved["blockers"]:
@@ -559,6 +615,8 @@ class Controller:
 
         def publish(event: dict) -> None:
             nonlocal current
+            if event.get("session_id") and secrets_to_redact:
+                self.live_secrets[event["session_id"]] = list(secrets_to_redact)
             events.put(event)
             state = "environment_prepared" if event["state"] == "ready" else "provisioning"
             try:
@@ -586,6 +644,7 @@ class Controller:
                     reports=self.root / "reports", store=self.sessions, ttl_seconds=ttl, user=user,
                     source_id=project["project_id"], provenance={"kind": "project", "project_id": project["project_id"],
                     "plan_id": project["plan"]["plan_id"], "repositories": project["repositories"]}, on_event=publish)
+            self.live_secrets.pop(result["session_id"], None)
             failed = result["state"] not in {"stopped", "expired"}
             try:
                 self.projects.update(project["project_id"], user, current["revision"],
@@ -702,3 +761,66 @@ class Controller:
                 content = stream.read(16000).decode("utf-8", errors="replace")
             logs.append({"name": path.name, "text": content, "excerpt": size > 16000})
         return logs
+
+    def _live_session(self, user: str, session_id: str) -> dict:
+        session = self.sessions.owned(session_id, user)
+        if session["state"] != "ready":
+            raise RunnerError("Live inspection needs a prepared, running environment.")
+        return session
+
+    def live_containers(self, user: str, session_id: str) -> dict:
+        from platform.live import available_inspectors, session_containers
+        self._live_session(user, session_id)
+        return {"containers": session_containers(session_id), "inspectors": available_inspectors(session_id)}
+
+    def live_logs(self, user: str, session_id: str, data: dict) -> dict:
+        from platform.live import container_logs
+        self._live_session(user, session_id)
+        tail = data.get("tail", 400)
+        if type(tail) is not int:
+            raise RunnerError("tail must be an integer.")
+        return self._redacted(session_id, container_logs(session_id, str(data.get("container") or ""), since=data.get("since") or None, tail=tail))
+
+    def live_exec(self, user: str, session_id: str, data: dict) -> dict:
+        from platform.live import exec_command, inspect_service
+        self._live_session(user, session_id)
+        if not isinstance(data, dict) or set(data) - {"container", "argv", "query", "database", "workdir"}:
+            raise RunnerError("Exec accepts container plus argv, or container plus an inspector query.")
+        if "query" in data:
+            result = inspect_service(session_id, str(data.get("container") or ""), data["query"], user=user, database=data.get("database"))
+        else:
+            result = exec_command(session_id, str(data.get("container") or ""), data.get("argv"), user=user, workdir=data.get("workdir"))
+        self._record_live_action(session_id, {"kind": "exec", "user": user, **{key: result[key] for key in ("container", "argv", "exit_code")}})
+        return self._redacted(session_id, result)
+
+    def live_mock_requests(self, user: str, session_id: str, data: dict) -> dict:
+        from platform.live import mock_requests
+        self._live_session(user, session_id)
+        limit = data.get("limit", 200)
+        if type(limit) is not int:
+            raise RunnerError("limit must be an integer.")
+        return self._redacted(session_id, mock_requests(session_id, str(data.get("container") or ""), limit=limit))
+
+    def live_snapshot(self, user: str, session_id: str, data: dict) -> dict:
+        from platform.live import snapshot_service
+        session = self._live_session(user, session_id)
+        result = snapshot_service(session_id, str(data.get("container") or ""), Path(session["record"]), user=user)
+        self._record_live_action(session_id, {"kind": "snapshot", "user": user, "container": result["container"], "file": result["file"]})
+        return result
+
+    def _record_live_action(self, session_id: str, entry: dict) -> None:
+        """An append-only trail of RCA actions kept with the session report."""
+        try:
+            record = Path(self.sessions.status(session_id)[0]["record"])
+            with (record / "rca-actions.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"at": time.time(), **entry}) + "\n")
+        except (OSError, IndexError, KeyError):
+            logging.warning("Could not record a live action for session %s", session_id)
+
+    def _redacted(self, session_id: str, payload: dict) -> dict:
+        """Remove the environment's injected secret values before live output leaves the host."""
+        from platform.redact import redact
+        secrets = self.live_secrets.get(session_id) or []
+        if not secrets:
+            return payload
+        return json.loads(redact(json.dumps(payload), secrets))

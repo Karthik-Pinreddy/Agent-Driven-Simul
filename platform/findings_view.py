@@ -31,5 +31,16 @@ def findings_view(analysis: dict | None) -> dict | None:
                            "limitation": item.get("limitation") or ""})
     connections = [{"from": item.get("source"), "to": item.get("target"), "how": item.get("description") or ""}
                    for item in analysis.get("connections") or []]
+    external_services = []
+    for component in analysis.get("components", []):
+        for dependency in component.get("dependencies") or []:
+            if isinstance(dependency, dict) and dependency.get("simulation") in {"mock", "real"}:
+                settings = sorted(name for name, requirement in (component.get("input_requirements") or {}).items()
+                                  if isinstance(requirement, dict) and requirement.get("dependency") == dependency.get("name"))
+                external_services.append({"component": component.get("component_id"), "dependency": dependency.get("name"),
+                                          "mode": dependency["simulation"], "settings": settings,
+                                          "note": "WireMock stand-in; canned responses, real service not called." if dependency["simulation"] == "mock"
+                                                  else "Real service; the team supplies its endpoint and credentials."})
     return {"applications": applications, "connections": connections, "containers": containers,
+            "external_services": external_services,
             "ask_team": ask_team, "blockers": list(analysis.get("blockers") or [])}
