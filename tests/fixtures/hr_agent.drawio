@@ -1,0 +1,33 @@
+<mxfile host="app.diagrams.net">
+  <diagram id="hr-agent" name="HR Agent HLD">
+    <mxGraphModel>
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="user" value="Employee (Microsoft Teams)" style="shape=actor" vertex="1" parent="1"/>
+        <mxCell id="agent" value="HR People Care Copilot Agent&lt;br&gt;(GPT-4.1, generative orchestration)" style="rounded=1" vertex="1" parent="1"/>
+        <mxCell id="entra" value="Entra ID (OAuth client credentials)" style="rounded=1" vertex="1" parent="1"/>
+        <mxCell id="t_leave" value="Topic: Leave Balance" style="rounded=1" vertex="1" parent="1"/>
+        <mxCell id="t_case" value="Topic: Create HR Case" style="rounded=1" vertex="1" parent="1"/>
+        <mxCell id="f_workday" value="Flow: Get Employee Profile" style="rounded=1" vertex="1" parent="1"/>
+        <mxCell id="f_case" value="Flow: Create Salesforce Case" style="rounded=1" vertex="1" parent="1"/>
+        <mxCell id="p_summary" value="AI Builder Prompt: Case Summary Formatter (gpt-4o)" style="rounded=1" vertex="1" parent="1"/>
+        <mxCell id="workday" value="Workday API" style="shape=cylinder" vertex="1" parent="1"/>
+        <mxCell id="sfdc" value="Salesforce (People Care)" style="shape=cylinder" vertex="1" parent="1"/>
+        <mxCell id="cosmos" value="Cosmos DB (conversation log)" style="shape=cylinder" vertex="1" parent="1"/>
+        <mxCell id="sp" value="SharePoint HR Policies (knowledge)" style="shape=document" vertex="1" parent="1"/>
+        <mxCell id="e1" edge="1" source="user" target="agent" parent="1"/>
+        <mxCell id="e2" value="triggers" edge="1" source="agent" target="t_leave" parent="1"/>
+        <mxCell id="e3" value="triggers" edge="1" source="agent" target="t_case" parent="1"/>
+        <mxCell id="e4" edge="1" source="t_leave" target="f_workday" parent="1"/>
+        <mxCell id="e5" edge="1" source="t_case" target="f_case" parent="1"/>
+        <mxCell id="e6" value="GET /api/workday/employee/{email}" edge="1" source="f_workday" target="workday" parent="1"/>
+        <mxCell id="e7" value="POST /api/salesforce/case" edge="1" source="f_case" target="sfdc" parent="1"/>
+        <mxCell id="e8" value="summarize" edge="1" source="f_case" target="p_summary" parent="1"/>
+        <mxCell id="e9" value="POST /oauth2/v2.0/token" edge="1" source="f_workday" target="entra" parent="1"/>
+        <mxCell id="e10" value="POST /api/cosmos/turns" edge="1" source="agent" target="cosmos" parent="1"/>
+        <mxCell id="e11" value="generative answers" edge="1" source="agent" target="sp" parent="1"/>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

@@ -1,0 +1,11 @@
+flowchart TD
+    U[Employee via Teams] --> A[IT Helpdesk Copilot Agent]
+    A -->|generative answers| K[(SharePoint IT FAQ knowledge)]
+    A --> T1[Topic: Reset Password]
+    A --> T2[Topic: Check Service Status]
+    T1 --> F1[Flow: Reset AD Password]
+    T2 --> F2[Flow: Query Service Health]
+    F1 -->|POST /api/identity/reset| AD[Active Directory API]
+    F2 -->|GET /api/status/{service}| SH[Service Health API]
+    F2 --> P1[Prompt: Status Summary gpt-4o-mini]
+    A -->|POST /api/log| L[(Log Analytics)]

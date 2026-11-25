@@ -1,0 +1,8 @@
+.venv
+.venv-local
+workspaces
+tests
+.git
+__pycache__
+*.pyc
+.env
