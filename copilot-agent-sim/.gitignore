@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+workspaces/
+*.egg-info/
+reports/
+# real Copilot Studio exports used as test fixtures are not committed (customer material)
+tests/fixtures/*.zip

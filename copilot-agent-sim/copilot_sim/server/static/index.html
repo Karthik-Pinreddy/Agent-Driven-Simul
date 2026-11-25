@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Copilot Agent Simulator</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0f1117; --panel:#161a23; --line:#262b38; --text:#e6e8ee; --muted:#8b93a7; --accent:#4f8cff; --bot:#1e2533; --user:#2a3d6b; --warn:#f5a623; --err:#ff5c5c; --ok:#3ddc84; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); height:100vh; display:grid; grid-template-rows:48px 1fr; }
+  header { display:flex; align-items:center; gap:16px; padding:0 16px; border-bottom:1px solid var(--line); background:var(--panel); }
+  header h1 { font-size:15px; margin:0; font-weight:600; }
+  header .pill { font-size:12px; color:var(--muted); border:1px solid var(--line); border-radius:999px; padding:2px 10px; }
+  header .spacer { flex:1; }
+  header select, header input, header button { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 8px; font-size:12px; }
+  header button { cursor:pointer; } header button:hover { border-color:var(--accent); }
+  main { display:grid; grid-template-columns: 1fr 420px; min-height:0; }
+  #chat { display:grid; grid-template-rows:1fr auto; min-height:0; border-right:1px solid var(--line); }
+  #messages { overflow:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:78%; padding:10px 12px; border-radius:12px; white-space:pre-wrap; word-break:break-word; }
+  .msg.bot { background:var(--bot); align-self:flex-start; border-bottom-left-radius:4px; }
+  .msg.user { background:var(--user); align-self:flex-end; border-bottom-right-radius:4px; }
+  .msg.event { background:transparent; color:var(--muted); font-size:12px; align-self:center; border:1px dashed var(--line); }
+  .msg .meta { font-size:11px; color:var(--muted); margin-top:6px; }
+  .card { background:#0b0e14; border:1px solid var(--line); border-radius:8px; padding:10px; margin-top:6px; font-size:12px; }
+  .card .cardtitle { color:var(--muted); font-size:11px; margin-bottom:6px; }
+  .card label { display:block; margin:6px 0 2px; color:var(--muted); }
+  .card input, .card select, .card textarea { width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:4px; padding:4px 6px; }
+  .card button { margin-top:8px; background:var(--accent); color:#fff; border:0; border-radius:6px; padding:6px 10px; cursor:pointer; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+  .chip { border:1px solid var(--accent); color:var(--accent); border-radius:999px; padding:2px 10px; cursor:pointer; font-size:12px; }
+  .chip:hover { background:var(--accent); color:#fff; }
+  #composer { display:flex; gap:8px; padding:12px 16px; border-top:1px solid var(--line); background:var(--panel); }
+  #composer input { flex:1; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:10px 12px; font-size:14px; }
+  #composer button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:0 16px; cursor:pointer; }
+  #side { display:grid; grid-template-rows:auto 1fr; min-height:0; }
+  #tabs { display:flex; border-bottom:1px solid var(--line); background:var(--panel); }
+  #tabs button { flex:1; background:none; border:0; color:var(--muted); padding:10px; cursor:pointer; border-bottom:2px solid transparent; }
+  #tabs button.active { color:var(--text); border-bottom-color:var(--accent); }
+  #panel { overflow:auto; padding:12px; font-size:12px; }
+  .kv { display:grid; grid-template-columns: 130px 1fr; gap:4px 8px; }
+  .kv div:nth-child(odd) { color:var(--muted); }
+  .span { padding:3px 0 3px 10px; border-left:2px solid var(--line); margin:2px 0; }
+  .span .n { color:var(--text); } .span .d { color:var(--muted); margin-left:6px; }
+  .span.llm { border-left-color:var(--accent); } .span.http { border-left-color:var(--ok); } .span.warning { border-left-color:var(--warn); color:var(--warn); } .span.flow { border-left-color:#b388ff; } .span.topic { border-left-color:#ffd166; }
+  table { width:100%; border-collapse:collapse; } th, td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top; } th { color:var(--muted); font-weight:500; }
+  code { background:#0b0e14; padding:1px 4px; border-radius:3px; }
+  .warn { color:var(--warn); } .err { color:var(--err); } .ok { color:var(--ok); }
+  .small { color:var(--muted); font-size:11px; }
+  #faults input { width:100%; margin:3px 0; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:4px; padding:4px 6px; }
+  #faults button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:5px 10px; cursor:pointer; margin-top:6px; }
+  #overlay { position:fixed; inset:0; background:rgba(0,0,0,.6); display:flex; align-items:center; justify-content:center; z-index:10; }
+  #uploadbox { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:20px; width:min(760px, 94vw); max-height:90vh; overflow:auto; }
+  #uploadbox h2 { margin:0 0 8px; font-size:16px; }
+  #uploadbox label { display:block; margin:10px 0 4px; color:var(--muted); font-size:12px; }
+  #uploadbox input[type=text], #uploadbox input:not([type]), #uploadbox textarea, #uploadbox input[type=file] { width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:inherit; }
+  #uploadbox .row { display:flex; gap:8px; align-items:center; margin-top:12px; }
+  #uploadbox button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:7px 12px; cursor:pointer; }
+  #uploadbox button[type=button] { background:transparent; border:1px solid var(--line); color:var(--text); }
+  #intakeresult pre { white-space:pre-wrap; background:#0b0e14; padding:8px; border-radius:6px; font-size:12px; max-height:40vh; overflow:auto; }
+  header select { max-width:220px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Copilot Agent Simulator</h1>
+  <span class="pill" id="provider">provider: …</span>
+  <span class="pill" id="pending" style="display:none">waiting for your answer</span>
+  <span class="spacer"></span>
+  <label class="small">workspace <select id="wsselect"><option value="">—</option></select></label>
+  <button id="upload">Upload architecture</button>
+  <label class="small">model override <input id="model" placeholder="e.g. gpt-4o-mini (all roles)" size="24"></label>
+  <button id="newconv">New conversation</button>
+</header>
+<div id="overlay" style="display:none">
+  <div id="uploadbox">
+    <h2>Upload an architecture</h2>
+    <p class="small">A Copilot Studio export (.zip) <b>or</b> an architecture diagram: draw.io (.drawio/.xml/.svg export), Visio .vsdx, Mermaid .mmd, PNG/JPG, PDF, .docx with the diagram embedded. Add notes (prompts, URLs, known issue) to improve the extraction. Images and prose need a vision-capable model configured in <code>.env</code>; draw.io / Visio / Mermaid — and notes written as arrows, e.g. <code>Topic: Leave -> Flow: Get Profile -> Workday API: GET /api/employee/{email}</code> — work fully offline.</p>
+    <form id="uploadform">
+      <label>Files <input type="file" id="files" name="files" multiple required></label>
+      <label>Workspace name <input id="wsname" name="name" placeholder="defaults to the file name"></label>
+      <label>Notes for the extractor (optional) <textarea id="notes" name="notes" rows="4" placeholder="e.g. The agent runs on GPT-4.1. The case-summary prompt uses gpt-4o and formatting is slow. Workday API returns employeeId, country, isManager."></textarea></label>
+      <label class="small"><input type="checkbox" id="force"> overwrite an existing workspace with the same name</label>
+      <div class="row"><button type="submit" id="uploadbtn">Create simulation</button> <button type="button" id="cancelupload">Cancel</button> <span id="uploadstatus" class="small"></span></div>
+    </form>
+    <div id="intakeresult" style="display:none"></div>
+  </div>
+</div>
+<main>
+  <section id="chat">
+    <div id="messages"></div>
+    <form id="composer">
+      <input id="text" autocomplete="off" placeholder="Message the agent… (JSON is treated as a card submission)">
+      <button type="submit">Send</button>
+    </form>
+  </section>
+  <aside id="side">
+    <div id="tabs">
+      <button data-tab="trace" class="active">Trace</button>
+      <button data-tab="llm">Model calls</button>
+      <button data-tab="mocks">Mocks</button>
+      <button data-tab="agent">Agent</button>
+      <button data-tab="intake">Intake</button>
+    </div>
+    <div id="panel"></div>
+  </aside>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+let info = null, convId = null, lastTurn = null, tab = 'trace', allLLM = [];
+
+function esc(s){ return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function modelOverride(){ const v = $('#model').value.trim(); return v ? {'*': v} : {}; }
+
+async function api(path, opts={}){ const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts}); if(!r.ok){ throw new Error(await r.text()); } return r.json(); }
+
+function addMsg(role, text, extra={}){
+  const el = document.createElement('div'); el.className = 'msg ' + role;
+  el.innerHTML = esc(text);
+  if (extra.attachments) for (const a of extra.attachments) el.appendChild(renderCard(a.content, extra.fields));
+  if (extra.suggestedActions && extra.suggestedActions.length){
+    const chips = document.createElement('div'); chips.className='chips';
+    for (const s of extra.suggestedActions){ const c=document.createElement('span'); c.className='chip'; c.textContent=s; c.onclick=()=>send(s); chips.appendChild(c); }
+    el.appendChild(chips);
+  }
+  if (extra.meta) { const m=document.createElement('div'); m.className='meta'; m.textContent = Object.entries(extra.meta).map(([k,v])=>k+': '+(typeof v==='string'?v:JSON.stringify(v))).join(' · '); el.appendChild(m); }
+  $('#messages').appendChild(el); $('#messages').scrollTop = 1e9;
+}
+
+function renderCard(card, fields){
+  const wrap = document.createElement('div'); wrap.className='card';
+  wrap.innerHTML = '<div class="cardtitle">Adaptive Card</div>';
+  const inputs = [];
+  const walk = (node) => {
+    if (!node) return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (typeof node !== 'object') return;
+    const t = node.type || '';
+    if (t === 'TextBlock' && node.text) { const p=document.createElement('div'); p.textContent=node.text; if(node.weight==='Bolder') p.style.fontWeight='600'; wrap.appendChild(p); }
+    else if (t === 'Input.ChoiceSet') { const l=document.createElement('label'); l.textContent=node.label||node.id; wrap.appendChild(l); const s=document.createElement('select'); s.dataset.id=node.id; s.innerHTML='<option value="">—</option>'+(node.choices||[]).map(c=>`<option value="${esc(c.value)}">${esc(c.title)}</option>`).join(''); wrap.appendChild(s); inputs.push(s); }
+    else if (t && t.startsWith('Input.')) { const l=document.createElement('label'); l.textContent=node.label||node.placeholder||node.id; wrap.appendChild(l); const i=document.createElement(node.isMultiline?'textarea':'input'); i.dataset.id=node.id; i.placeholder=node.placeholder||''; wrap.appendChild(i); inputs.push(i); }
+    else if (t === 'Action.Submit' || t === 'Action.Execute') { const b=document.createElement('button'); b.textContent=node.title||'Submit'; b.onclick=()=>{ const v={...(node.data||{})}; for(const i of inputs) v[i.dataset.id]=i.value; submitCard(v); }; wrap.appendChild(b); }
+    for (const k of ['body','items','columns','actions','card']) if (node[k]) walk(node[k]);
+  };
+  walk(card);
+  if (!wrap.querySelector('button') && (inputs.length || (fields && fields.length))) { const b=document.createElement('button'); b.textContent='Submit'; b.onclick=()=>{ const v={}; for(const i of inputs) v[i.dataset.id]=i.value; submitCard(v); }; wrap.appendChild(b); }
+  const pre=document.createElement('details'); pre.innerHTML='<summary class="small">raw JSON</summary><pre class="small">'+esc(JSON.stringify(card,null,1)).slice(0,4000)+'</pre>'; wrap.appendChild(pre);
+  return wrap;
+}
+
+function showTurn(res){
+  for (const m of res.messages){
+    if (m.kind === 'event') { addMsg('event', m.meta && m.meta.event ? 'event: '+m.meta.event : 'event'); continue; }
+    addMsg('bot', m.text, {attachments:m.attachments, suggestedActions:m.suggestedActions, fields: m.meta && m.meta.fields, meta: m.meta && m.meta.source ? {source:m.meta.source} : null});
+  }
+  lastTurn = res; allLLM.push(...(res.trace.llm_calls||[]));
+  $('#pending').style.display = res.pending ? '' : 'none';
+  renderPanel();
+}
+
+async function newConv(){
+  if (!info || !info.active) return;
+  $('#messages').innerHTML=''; allLLM=[];
+  const res = await api('/api/conversations', {method:'POST', body: JSON.stringify({model_override: modelOverride()})});
+  convId = res.conversation_id; showTurn(res);
+  if (info && info.conversation_starters && info.conversation_starters.length) addMsg('event', 'starters: ' + info.conversation_starters.map(s=>s.text).join(' · '));
+}
+async function send(text, value){
+  if (!convId) await newConv();
+  addMsg('user', text || JSON.stringify(value));
+  try { const res = await api(`/api/conversations/${convId}/messages`, {method:'POST', body: JSON.stringify({text, value, model_override: modelOverride()})}); showTurn(res); }
+  catch(e){ addMsg('event', 'error: '+e.message); }
+}
+function submitCard(value){ send('', value); }
+
+function spanHtml(s, depth){
+  const d = s.detail || {}; const bits=[];
+  if (s.duration_ms) bits.push(s.duration_ms.toFixed(1)+' ms');
+  for (const k of ['status','outcome','branch','model','latency_ms','matched','via','result','topic','trigger']) if (d[k]!==undefined && d[k]!==null) bits.push(k+'='+(typeof d[k]==='number'?d[k].toFixed?d[k].toFixed(1):d[k]:d[k]));
+  if (d.error) bits.push('<span class="err">'+esc(JSON.stringify(d.error)).slice(0,120)+'</span>');
+  let h = `<div class="span ${esc(s.kind)}" style="margin-left:${depth*10}px"><span class="n">${esc(s.kind)}</span> ${esc(s.name)} <span class="d">${bits.join(' · ')}</span></div>`;
+  for (const c of (s.children||[])) h += spanHtml(c, depth+1);
+  return h;
+}
+
+function renderPanel(){
+  const p = $('#panel');
+  if (tab === 'trace'){
+    if (!lastTurn) { p.innerHTML = '<div class="small">Send a message to see the trace.</div>'; return; }
+    const s = lastTurn.trace.summary;
+    p.innerHTML = `<div class="kv"><div>total</div><div>${s.total_ms} ms</div><div>model time</div><div>${s.llm_ms} ms (${(s.llm_share*100).toFixed(0)}%) in ${s.llm_calls} call(s)</div><div>http (mocks)</div><div>${s.http_ms} ms in ${s.http_calls} call(s)</div><div>topics</div><div>${esc((lastTurn.topics||[]).join(' → '))}</div><div>warnings</div><div class="${s.warnings?'warn':''}">${s.warnings}</div></div><hr style="border-color:var(--line)">`
+      + lastTurn.trace.spans.map(s=>spanHtml(s,0)).join('')
+      + (lastTurn.trace.warnings.length ? '<hr style="border-color:var(--line)"><div class="warn">'+lastTurn.trace.warnings.map(esc).join('<br>')+'</div>' : '');
+  } else if (tab === 'llm'){
+    if (!allLLM.length) { p.innerHTML='<div class="small">No model calls yet.</div>'; return; }
+    const rows = allLLM.map(c=>`<tr><td>${esc(c.role)}</td><td>${esc(c.label)}</td><td><code>${esc(c.model_hint||'')}</code> → <code>${esc(c.model)}</code></td><td>${(c.latency_ms||0).toFixed(0)}</td><td>${c.ttft_ms!=null?c.ttft_ms.toFixed(0):'–'}</td><td>${c.prompt_tokens??'–'}/${c.completion_tokens??'–'}</td><td class="${c.error?'err':''}">${esc(c.error||c.finish_reason||'')}</td></tr>`).join('');
+    const total = allLLM.reduce((a,c)=>a+(c.latency_ms||0),0);
+    p.innerHTML = `<div class="small">${allLLM.length} call(s), ${total.toFixed(0)} ms total in this conversation. Hint = Copilot Studio model id from the export; → = local model used.</div><table><tr><th>role</th><th>label</th><th>model</th><th>ms</th><th>ttft</th><th>tok in/out</th><th>finish</th></tr>${rows}</table>`;
+  } else if (tab === 'mocks'){
+    api('/api/mocks/requests?limit=60').then(reqs => api('/api/mocks/faults').then(faults => {
+      const deps = (info.dependencies||[]).map(d=>`<li>${esc(d.name)} <span class="small">(${esc(d.kind)}, ${d.routes} route(s)${d.mockable?'':', not mocked'})</span></li>`).join('');
+      const fl = faults.map(f=>`<li><code>${esc(f.id)}</code> ${esc(f.dependency||'*')} ${esc(f.path_regex||'')} ${f.variant?'variant='+esc(f.variant):''} ${f.status?'status='+f.status:''} ${f.delay_ms?'delay='+f.delay_ms+'ms':''} · hits ${f.hits} <a href="#" data-del="${esc(f.id)}">remove</a></li>`).join('') || '<li class="small">none</li>';
+      const rows = reqs.slice().reverse().map(r=>`<tr><td class="small">${esc(r.at.slice(11,19))}</td><td>${esc(r.method)}</td><td><code>${esc(r.dependency||'?')}</code>${esc(r.path)}</td><td class="${r.status>=400?'err':'ok'}">${r.status}</td><td class="small">${esc(r.matched)}</td></tr>`).join('');
+      p.innerHTML = `<b>Dependencies</b><ul>${deps}</ul><b>Active faults</b><ul id="faultlist">${fl}</ul>
+        <div id="faults"><b>Inject a fault</b><input id="f_dep" placeholder="dependency id (blank = all)"><input id="f_path" placeholder="path regex, e.g. /api/workday"><input id="f_variant" placeholder="variant: slow | server_error | timeout | unauthorized | business_error"><input id="f_delay" placeholder="delay_ms (optional)"><input id="f_status" placeholder="status (optional)"><button id="f_add">Add fault</button> <button id="f_clear">Clear all</button></div>
+        <hr style="border-color:var(--line)"><b>Request journal</b> <span class="small">(latest first)</span><table><tr><th>time</th><th>m</th><th>target</th><th>st</th><th>matched</th></tr>${rows}</table>`;
+      $('#f_add').onclick = async () => { const b={}; if($('#f_dep').value) b.dependency=$('#f_dep').value; if($('#f_path').value) b.path_regex=$('#f_path').value; if($('#f_variant').value) b.variant=$('#f_variant').value; if($('#f_delay').value) b.delay_ms=+$('#f_delay').value; if($('#f_status').value) b.status=+$('#f_status').value; await api('/api/mocks/faults',{method:'POST',body:JSON.stringify(b)}); renderPanel(); };
+      $('#f_clear').onclick = async () => { await api('/api/mocks/faults',{method:'DELETE'}); renderPanel(); };
+      p.querySelectorAll('a[data-del]').forEach(a=>a.onclick=async e=>{e.preventDefault(); await api('/api/mocks/faults?id='+a.dataset.del,{method:'DELETE'}); renderPanel();});
+    }));
+  } else if (tab === 'agent'){
+    const a = info.agent;
+    p.innerHTML = `<div class="kv"><div>name</div><div>${esc(a.name)}</div><div>orchestration</div><div>${esc(a.orchestration)} (model id <code>${esc(a.model_hint||'–')}</code>)</div><div>auth</div><div>${esc(a.authentication_mode)}</div><div>models in use</div><div>${Object.entries(info.models_in_use).map(([m,u])=>`<code>${esc(m)}</code> ← ${u.length} use(s)`).join('<br>')}</div><div>model map</div><div><code>${esc(JSON.stringify(info.model_map))}</code></div><div>knowledge</div><div>${info.knowledge_available?'available':'none (drop files into workspace/knowledge/)'}</div></div>
+      <details open><summary>Topics (${info.topics.length})</summary><ul>${info.topics.map(t=>`<li>${esc(t.name)} <span class="small">${esc(t.trigger)}${t.phrases.length?' · '+esc(t.phrases.slice(0,4).join(', ')):''}</span></li>`).join('')}</ul></details>
+      <details><summary>Prompts (${info.prompts.length})</summary><ul>${info.prompts.map(x=>`<li>${esc(x.name)} <code>${esc(x.model)}</code></li>`).join('')}</ul></details>
+      <details><summary>Flows (${info.flows.length})</summary><ul>${info.flows.map(x=>`<li>${esc(x.name)}</li>`).join('')}</ul></details>
+      <details><summary>Tools (${info.tools.length})</summary><ul>${info.tools.map(x=>`<li>${esc(x.name)} <span class="small">${esc(x.kind)}</span></li>`).join('')}</ul></details>
+      <details><summary>Assumptions (${info.assumptions.length})</summary><ul>${info.assumptions.map(x=>`<li>${esc(x)}</li>`).join('')}</ul></details>
+      <details><summary>Limitations (${info.limitations.length})</summary><ul>${info.limitations.map(x=>`<li>${esc(x)}</li>`).join('')}</ul></details>
+      <details><summary>Instructions</summary><pre style="white-space:pre-wrap">${esc(a.instructions)}</pre></details>`;
+  } else if (tab === 'intake'){
+    const it = info.intake;
+    if (!it) { p.innerHTML = `<div class="small">This workspace was created from a Copilot Studio export, so there is no diagram intake. Assumptions and limitations are on the <b>Agent</b> tab.</div>`; return; }
+    p.innerHTML = `<div class="kv"><div>extraction</div><div>${esc(it.method||'–')}</div><div>assumptions</div><div>${it.assumptions.length}</div><div>open questions</div><div>${it.unknowns.length}</div></div>
+      <p class="small">Edit <code>workspaces/${esc(info.workspace_name)}/architecture.json</code> (or the files under <code>export/</code>) and click re-synthesize to rebuild topics, flows, prompts and mocks.</p>
+      <button id="resynth" class="chip">Re-synthesize from architecture.json</button> <span id="resynthstatus" class="small"></span>
+      <hr style="border-color:var(--line)"><pre style="white-space:pre-wrap">${esc(it.report)}</pre>`;
+    $('#resynth').onclick = async () => { $('#resynthstatus').textContent = 'working…'; try { await api(`/api/workspaces/${encodeURIComponent(info.workspace_name)}/resynthesize`, {method:'POST'}); await loadInfo(); await newConv(); $('#resynthstatus').textContent='done'; } catch(e){ $('#resynthstatus').textContent = 'failed: ' + e.message; } };
+  }
+}
+
+async function loadInfo(){
+  info = await api('/api/info');
+  const sel = $('#wsselect');
+  sel.innerHTML = '<option value="">—</option>' + (info.workspaces||[]).map(w => `<option value="${esc(w.name)}" ${info.active && w.name===info.workspace_name ? 'selected':''}>${esc(w.agent)} (${esc(w.name)}${w.from_diagram?', diagram':''})</option>`).join('');
+  if (!info.active) {
+    $('#title').textContent = 'Copilot Agent Simulator';
+    $('#provider').textContent = 'no active workspace';
+    showUpload(true);
+    return false;
+  }
+  $('#title').textContent = info.agent.name + ' · simulator';
+  $('#provider').textContent = `provider: ${info.provider}` + (info.default_model && info.default_model!=='scripted' ? ` · ${info.default_model}` : '');
+  return true;
+}
+
+function showUpload(on){ $('#overlay').style.display = on ? 'flex' : 'none'; if (on) { $('#intakeresult').style.display='none'; $('#uploadstatus').textContent=''; } }
+
+$('#upload').onclick = () => showUpload(true);
+$('#cancelupload').onclick = () => { if (info && info.active) showUpload(false); };
+$('#wsselect').onchange = async e => { if (!e.target.value) return; await api(`/api/workspaces/${encodeURIComponent(e.target.value)}/activate`, {method:'POST'}); await loadInfo(); await newConv(); };
+$('#uploadform').addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData();
+  for (const f of $('#files').files) fd.append('files', f);
+  fd.append('name', $('#wsname').value); fd.append('notes', $('#notes').value); fd.append('force', $('#force').checked ? 'true' : 'false');
+  $('#uploadbtn').disabled = true; $('#uploadstatus').textContent = 'extracting architecture, synthesizing agent, generating mocks…';
+  try {
+    const r = await fetch('/api/intake', {method:'POST', body: fd});
+    const body = await r.json();
+    if (!r.ok) throw new Error(body.detail || JSON.stringify(body));
+    $('#uploadstatus').textContent = 'done';
+    const res = $('#intakeresult'); res.style.display = '';
+    res.innerHTML = `<h3 style="margin:14px 0 6px;font-size:14px">${esc(body.agent)} <span class="small">(${esc(body.kind)} → workspace <code>${esc(body.workspace_name)}</code>)</span></h3>
+      <pre>${esc(body.summary||'')}</pre>
+      ${body.assumptions && body.assumptions.length ? `<details open><summary>Assumptions to confirm (${body.assumptions.length})</summary><ul class="small">${body.assumptions.map(a=>`<li>${esc(a)}</li>`).join('')}</ul></details>` : ''}
+      ${body.unknowns && body.unknowns.length ? `<details open><summary>Questions for the owning team (${body.unknowns.length})</summary><ul class="small">${body.unknowns.map(a=>`<li>${esc(a)}</li>`).join('')}</ul></details>` : ''}
+      ${body.warnings && body.warnings.length ? `<details><summary>Warnings</summary><ul class="small warn">${body.warnings.map(a=>`<li>${esc(a)}</li>`).join('')}</ul></details>` : ''}
+      <div class="row"><button id="openagent">Open the simulated agent</button></div>`;
+    $('#openagent').onclick = async () => { showUpload(false); await loadInfo(); tab='intake'; document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('active', b.dataset.tab==='intake')); await newConv(); };
+  } catch(err) { $('#uploadstatus').textContent = 'failed: ' + err.message; }
+  finally { $('#uploadbtn').disabled = false; }
+});
+
+$('#tabs').addEventListener('click', e => { if (e.target.dataset.tab){ tab = e.target.dataset.tab; document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('active', b===e.target)); renderPanel(); } });
+$('#composer').addEventListener('submit', e => { e.preventDefault(); const t=$('#text').value.trim(); if(!t) return; $('#text').value=''; send(t); });
+$('#newconv').onclick = newConv;
+
+(async () => {
+  if (await loadInfo()) { showUpload(false); await newConv(); }
+})();
+</script>
+</body>
+</html>

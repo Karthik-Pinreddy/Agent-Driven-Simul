@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "copilot-agent-sim"
+version = "0.1.0"
+description = "Re-implement a Copilot Studio agent from its exported architecture, mock its dependencies, and reproduce incidents locally."
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "httpx>=0.27",
+    "openai>=1.40",
+    "python-dotenv>=1.0",
+    "python-docx>=1.1",
+    "python-multipart>=0.0.9",
+    "pypdf>=4.0",
+]
+
+[project.optional-dependencies]
+pdf = ["pymupdf>=1.24"]
+
+[project.scripts]
+copilot-sim = "copilot_sim.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["copilot_sim*"]
+
+[tool.setuptools.package-data]
+"copilot_sim.server" = ["static/*"]
+"copilot_sim.env" = ["Dockerfile.tmpl"]
