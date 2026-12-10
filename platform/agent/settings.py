@@ -32,6 +32,7 @@ class AgentSettings:
     token_limit: int | None = None
     max_completion_tokens: int | None = None
     context_limit_bytes: int | None = None
+    checkpoint_bytes: int | None = None
     max_invalid_finalizations: int | None = None
     documentation_hosts: tuple[str, ...] = DEFAULT_DOCUMENTATION_HOSTS
 
@@ -100,6 +101,7 @@ class AgentSettings:
                    token_limit=budget("SANDBOX_MODEL_TOKEN_LIMIT", 0, 0, 100000000) or None,
                    max_completion_tokens=budget("SANDBOX_MODEL_MAX_OUTPUT_TOKENS", 0, 0, 128000) or None,
                    context_limit_bytes=budget("SANDBOX_MODEL_CONTEXT_BYTES", 0, 0, 16000000) or None,
+                   checkpoint_bytes=budget("SANDBOX_MODEL_CHECKPOINT_BYTES", 0, 0, 4000000) or None,
                    max_invalid_finalizations=budget("SANDBOX_MODEL_MAX_INVALID_RESULTS", 0, 0, 2000) or None,
                    documentation_hosts=documentation_hosts)
 

@@ -12,11 +12,11 @@ _CHECKPOINT_SCHEMA = {
         "repositories": {"type": "array", "minItems": 1, "maxItems": 10000, "items": {
             "type": "object", "additionalProperties": False, "required": ["repository_id", "notes", "evidence"],
             "properties": {
-                "repository_id": {"type": "string"}, "notes": {"type": "string", "maxLength": 4000},
-                "evidence": {"type": "array", "maxItems": 16, "items": {
+                "repository_id": {"type": "string"}, "notes": {"type": "string", "maxLength": 12000},
+                "evidence": {"type": "array", "maxItems": 64, "items": {
                     "type": "object", "additionalProperties": False, "required": ["path", "line"],
                     "properties": {"path": {"type": "string"}, "line": {"type": "integer"}}}}}}},
-        "unresolved": {"type": "string", "maxLength": 4000}},
+        "unresolved": {"type": "string", "maxLength": 12000}},
 }
 _DEPENDENCY_PROVIDERS = {"local": "platform", "emulated": "platform", "mocked": "platform", "external": "team"}
 _SOURCE_HINTS = (

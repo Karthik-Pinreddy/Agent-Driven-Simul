@@ -11,7 +11,7 @@ from unittest.mock import patch
 from openai.types.chat import ChatCompletionMessage
 
 from platform.controller import Controller
-from platform.errors import ReviewError
+from platform.errors import ReviewError, RunnerError
 from platform.project_inputs import _evidence_text, validate_analysis
 from platform.project_plan import execution_targets
 from platform.setup_agent import AgentSettings, RepositoryTools, _request_completion, analyze
@@ -316,6 +316,56 @@ class ComponentReviewTests(unittest.TestCase):
         requirements = {component["component_id"]: set(component["input_requirements"]) for component in result["components"]}
         self.assertEqual(requirements, {"web": {"APP_SECRET"}, "worker": {"WORKER_TOKEN"}})
         self.assertEqual(result["model_usage"]["result_corrections"], 1)
+
+
+class ToolFailureTests(unittest.TestCase):
+    def test_repeated_invalid_checkpoints_stop_and_report_the_failure(self):
+        repository = "a" * 32
+        message = ChatCompletionMessage(role="assistant", tool_calls=[{
+            "id": "fixture", "type": "function",
+            "function": {"name": "save_setup_progress", "arguments": "{}"},
+        }])
+        response = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls")], usage=None)
+        progress = []
+        with patch.object(AgentSettings, "client") as factory:
+            client = factory.return_value.__enter__.return_value
+            client.chat.completions.create.return_value = response
+            settings = AgentSettings("openai_compatible", "https://model.invalid/v1", "fixture", "fixture-key", "",
+                                     max_calls=20, timeout=30)
+            with self.assertRaisesRegex(RunnerError, "repeatedly failed.*Checkpoint requires"):
+                analyze({repository: {"app.py": b"print('ok')\n"}}, progress=progress.append, settings=settings)
+        self.assertEqual(client.chat.completions.create.call_count, 3)
+        self.assertTrue(any("Last tool failure: save_setup_progress: Checkpoint requires" in item for item in progress))
+
+    def test_step_limit_reports_last_source_tool_failure(self):
+        repository = "a" * 32
+        message = ChatCompletionMessage(role="assistant", tool_calls=[{
+            "id": "fixture", "type": "function",
+            "function": {"name": "read_file", "arguments": json.dumps({"repository_id": repository, "path": "missing.py"})},
+        }])
+        response = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls")], usage=None)
+        with patch.object(AgentSettings, "client") as factory:
+            factory.return_value.__enter__.return_value.chat.completions.create.return_value = response
+            settings = AgentSettings("openai_compatible", "https://model.invalid/v1", "fixture", "fixture-key", "",
+                                     max_calls=2, timeout=30)
+            with self.assertRaisesRegex(RunnerError, "step limit.*Last tool failure: read_file: File is not"):
+                analyze({repository: {"app.py": b"print('ok')\n"}}, settings=settings)
+
+    def test_repeating_an_already_answered_source_request_stops_the_pass(self):
+        repository = "a" * 32
+        message = ChatCompletionMessage(role="assistant", tool_calls=[{
+            "id": "fixture", "type": "function",
+            "function": {"name": "read_file", "arguments": json.dumps({"repository_id": repository, "path": "app.py"})},
+        }])
+        response = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls")], usage=None)
+        with patch.object(AgentSettings, "client") as factory:
+            client = factory.return_value.__enter__.return_value
+            client.chat.completions.create.return_value = response
+            settings = AgentSettings("openai_compatible", "https://model.invalid/v1", "fixture", "fixture-key", "",
+                                     max_calls=20, timeout=30)
+            with self.assertRaisesRegex(RunnerError, "repeated the same already-answered source request"):
+                analyze({repository: {"app.py": b"print('ok')\n"}}, settings=settings)
+        self.assertEqual(client.chat.completions.create.call_count, 4)
 
 
 class HeartbeatTests(unittest.TestCase):

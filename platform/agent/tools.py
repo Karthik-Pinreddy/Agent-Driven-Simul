@@ -84,8 +84,10 @@ class RepositoryTools:
         path = arguments.get("path")
         first = arguments.get("start_line", 1)
         last = arguments.get("end_line", first + 119 if type(first) is int else 0)
-        if type(first) is not int or type(last) is not int or first < 1 or not first <= last < first + 160:
+        if type(first) is not int or type(last) is not int or first < 1 or last < first:
             raise RunnerError("Read at most 160 lines with positive, inclusive line numbers.")
+        # An over-long range is served as its first 160 lines; truncated/next_line tell the model to continue.
+        last = min(last, first + 159)
         lines = self._lines(repository_id, path)
         result = {"path": path, "total_lines": len(lines), "lines": [],
                   "truncated": first <= min(last, len(lines)), "next_line": first if first <= len(lines) else None}
@@ -648,9 +650,29 @@ def analysis_tools(repositories: dict[str, dict[str, bytes]] | None = None, *, c
 
 def _checkpoint(arguments: dict, tools: RepositoryTools) -> dict:
     from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import best_match
 
-    if not Draft202012Validator(_CHECKPOINT_SCHEMA).is_valid(arguments):
-        raise RunnerError("Checkpoint requires repositories with repository_id, notes and evidence, plus unresolved questions.")
+    if "unresolved" not in arguments:
+        arguments = {**arguments, "unresolved": "Unresolved questions were not provided. Review remaining setup facts before submitting findings."}
+    repositories = arguments.get("repositories")
+    if isinstance(repositories, str):
+        try:
+            repositories = json.loads(repositories)
+        except ValueError:
+            pass
+    if isinstance(repositories, dict) and "repository_id" in repositories:
+        repositories = [repositories]
+    if isinstance(repositories, list):
+        arguments = {**arguments, "repositories": repositories}
+    failure = best_match(Draft202012Validator(_CHECKPOINT_SCHEMA).iter_errors(arguments))
+    if failure is not None:
+        location = "/".join(str(part) for part in failure.absolute_path) or "(root)"
+        detail = failure.message if len(failure.message) <= 200 else f"{failure.validator} constraint failed (expected {failure.validator_value!r})"
+        if failure.validator == "type":
+            detail = f"type constraint failed (expected {failure.validator_value!r}, received {type(failure.instance).__name__})"
+        raise RunnerError("Checkpoint requires repositories with repository_id, notes and evidence, plus unresolved questions. "
+                          f"Problem at {location}: {detail}. Notes and unresolved are each limited to 12000 characters and evidence to 64 citations per repository; "
+                          "record every setting name with its path and line so nothing needs re-reading.")
     identities = [item["repository_id"] for item in arguments["repositories"]]
     if len(set(identities)) != len(identities) or set(identities) != set(tools.repositories):
         raise RunnerError("Checkpoint must cover every project repository exactly once, including unread repositories.")
@@ -662,7 +684,14 @@ def _checkpoint(arguments: dict, tools: RepositoryTools) -> dict:
         for citation in item["evidence"]:
             identity = (item["repository_id"], citation["path"], citation["line"])
             if identity not in tools.delivered:
-                raise RunnerError("Checkpoint citations must reference numbered lines already read from that repository.")
+                available = sorted((path, line) for repository_id, path, line in tools.delivered
+                                   if repository_id == item["repository_id"])
+                available.sort(key=lambda entry: (entry[0] != citation["path"], entry[0], entry[1]))
+                examples = ", ".join(f"{path}:{line}" for path, line in available[:3])
+                raise RunnerError("Checkpoint citations must reference numbered lines already read from that repository. "
+                                  f"Not delivered: {citation['path']}:{citation['line']}. "
+                                  + (f"Replace or remove it; previously delivered examples: {examples}." if examples
+                                     else "Remove it; no lines have been delivered for this repository."))
             citation["text"] = tools.cache[identity]
     result["unresolved"] = "\n".join(_sanitize(line) for line in result["unresolved"].splitlines())
     if len(_json_text(result).encode()) > _CHECKPOINT_SOURCE_BYTES:

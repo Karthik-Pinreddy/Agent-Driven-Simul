@@ -84,23 +84,44 @@ def _convert_tools(tools: list | None) -> list[dict]:
     return converted
 
 
+def _repair_input(schema: dict | None, arguments) -> dict:
+    """Claude sometimes JSON-encodes a nested array/object argument as a string; decode it when the schema expects the container."""
+    if not isinstance(arguments, dict) or not isinstance(schema, dict):
+        return arguments if isinstance(arguments, dict) else {}
+    expected = {"array": list, "object": dict, "integer": int}
+    repaired = dict(arguments)
+    for name, declared in (schema.get("properties") or {}).items():
+        value, kind = repaired.get(name), (declared or {}).get("type")
+        if not isinstance(value, str) or kind not in expected:
+            continue
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            continue
+        if isinstance(decoded, expected[kind]) and not isinstance(decoded, bool):
+            repaired[name] = decoded
+    return repaired
+
+
 def _convert_tool_choice(choice, tools: list[dict], *, forcing_supported: bool) -> tuple[dict | None, str]:
     """Anthropic tool_choice plus a steering sentence for deployments that only accept auto."""
     if not tools:
         return None, ""
-    parallel = {"disable_parallel_tool_use": True}
+    # The loop disables parallel calls only because OpenAI strict schemas require it; the loop
+    # itself batches up to eight tool calls per response, so let Claude use that capacity.
     if isinstance(choice, dict) and choice.get("type") == "function":
         name = choice["function"]["name"]
         if forcing_supported:
-            return {"type": "tool", "name": name, **parallel}, ""
-        return {"type": "auto", **parallel}, f"You MUST respond by calling the tool named {name} now, with no other text."
+            return {"type": "tool", "name": name}, ""
+        return {"type": "auto"}, f"You MUST respond by calling the tool named {name} now, with no other text."
     if choice == "required":
         if forcing_supported:
-            return {"type": "any", **parallel}, ""
-        return {"type": "auto", **parallel}, "You MUST respond with exactly one tool call and no prose. Plain text is not accepted."
+            return {"type": "any"}, ""
+        return {"type": "auto"}, ("You MUST respond with tool calls and no prose; plain text is not accepted. "
+                                  "Issue independent lookups together, up to eight tool calls in one response.")
     if choice == "none":
         return {"type": "none"}, ""
-    return {"type": "auto", **parallel}, ""
+    return {"type": "auto"}, ""
 
 
 def _convert_messages(messages: list[dict]) -> tuple[str, list[dict]]:
@@ -140,6 +161,28 @@ def _convert_messages(messages: list[dict]) -> tuple[str, list[dict]]:
     return "\n".join(system_parts), converted
 
 
+def _insist(message: "_Message", wanted: str | None) -> list[dict]:
+    """History turns that reject an unsatisfactory response and ask again for the required tool call."""
+    blocks = []
+    if message.content:
+        blocks.append({"type": "text", "text": message.content})
+    for call in message.tool_calls or []:
+        try:
+            arguments = json.loads(call.function.arguments or "{}")
+        except ValueError:
+            arguments = {"_raw": call.function.arguments}
+        blocks.append({"type": "tool_use", "id": call.id, "name": call.function.name, "input": arguments})
+    if not blocks:
+        blocks.append({"type": "text", "text": "(no content)"})
+    required = f"the tool {wanted}" if wanted else "exactly one tool"
+    results = [{"type": "tool_result", "tool_use_id": call.id, "is_error": True,
+                "content": f"Not executed: {call.function.name} is not allowed in this turn. Call {required} instead."}
+               for call in message.tool_calls or []]
+    reason = "That response called a different tool" if message.tool_calls else "That was prose"
+    return [{"role": "assistant", "content": blocks},
+            {"role": "user", "content": results + [{"type": "text", "text": f"{reason}. Call {required} now; respond only with that tool call."}]}]
+
+
 class _Completions:
     def __init__(self, client: "AnthropicChatClient"):
         self._client = client
@@ -154,8 +197,12 @@ class _Completions:
             body = {"model": model, "max_tokens": max_completion_tokens or DEFAULT_MAX_TOKENS, "messages": converted}
             steer = ""
             if anthropic_tools:
-                body["tools"] = anthropic_tools
-                choice, steer = _convert_tool_choice(tool_choice, anthropic_tools, forcing_supported=self._client.forcing_supported)
+                offered = anthropic_tools
+                if wanted and not self._client.forcing_supported:
+                    # A deployment that only accepts auto cannot be forced onto one tool, so offer nothing else.
+                    offered = [tool for tool in anthropic_tools if tool["name"] == wanted] or anthropic_tools
+                body["tools"] = offered
+                choice, steer = _convert_tool_choice(tool_choice, offered, forcing_supported=self._client.forcing_supported)
                 if choice:
                     body["tool_choice"] = choice
             if system or steer:
@@ -164,15 +211,12 @@ class _Completions:
             if data is None:
                 # The deployment refused forced tool choice; remember that and resend with auto plus steering.
                 continue
-            response = self._response(data, model)
+            response = self._response(data, model, {tool["name"]: tool["input_schema"] for tool in anthropic_tools})
             calls = response.choices[0].message.tool_calls or []
             satisfied = not forced or (calls and (wanted is None or calls[0].function.name == wanted))
             if satisfied or attempt == 2:
                 return response
-            # Text instead of the required tool call: feed it back and insist once more.
-            converted = converted + [{"role": "assistant", "content": [{"type": "text", "text": response.choices[0].message.content or "(no content)"}]},
-                                     {"role": "user", "content": [{"type": "text", "text":
-                                      f"That was prose. Call the tool {wanted or 'the task requires'} now; respond only with the tool call."}]}]
+            converted = converted + _insist(response.choices[0].message, wanted)
         return response
 
     def _post(self, body: dict, timeout: float) -> dict | None:
@@ -195,14 +239,16 @@ class _Completions:
         return response.json()
 
     @staticmethod
-    def _response(data: dict, model: str) -> "_Response":
+    def _response(data: dict, model: str, schemas: dict[str, dict] | None = None) -> "_Response":
         text_parts, tool_calls = [], []
         for block in data.get("content") or []:
             if block.get("type") == "text":
                 text_parts.append(block.get("text", ""))
             elif block.get("type") == "tool_use":
-                tool_calls.append(_ToolCall(block.get("id") or "toolu_" + uuid.uuid4().hex[:24], block.get("name", ""),
-                                            json.dumps(block.get("input") or {}, ensure_ascii=False)))
+                name = block.get("name", "")
+                arguments = _repair_input((schemas or {}).get(name), block.get("input") or {})
+                tool_calls.append(_ToolCall(block.get("id") or "toolu_" + uuid.uuid4().hex[:24], name,
+                                            json.dumps(arguments, ensure_ascii=False)))
         usage = data.get("usage") or {}
         message = _Message("".join(text_parts) or None, tool_calls)
         finish = _STOP_REASONS.get(data.get("stop_reason") or "", "stop")

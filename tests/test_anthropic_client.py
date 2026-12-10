@@ -56,7 +56,7 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertEqual((call.id, call.function.name, json.loads(call.function.arguments)), ("toolu_1", "list_files", {"repository_id": "r"}))
         dumped = response.choices[0].message.model_dump(exclude_none=True)
         self.assertEqual(dumped["tool_calls"][0]["function"]["name"], "list_files")
-        self.assertEqual(bodies[0]["tool_choice"], {"type": "any", "disable_parallel_tool_use": True})
+        self.assertEqual(bodies[0]["tool_choice"], {"type": "any"})
         self.assertEqual(bodies[0]["max_tokens"], 100)
         self.assertEqual(bodies[0]["system"], "s")
 
@@ -82,6 +82,49 @@ class AnthropicAdapterTests(unittest.TestCase):
         self.assertIn("save_setup_progress", bodies[1]["system"])
         self.assertEqual(bodies[2]["messages"][-1]["content"][0]["text"][:14], "That was prose")
         self.assertEqual(response.choices[0].message.tool_calls[0].function.name, "save_setup_progress")
+
+    def test_forced_tool_on_an_auto_only_deployment_offers_only_that_tool_and_rejects_other_calls(self) -> None:
+        bodies = []
+        tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}
+                 for name in ("read_source", "save_setup_progress", "finish_analysis")]
+
+        def handler(request):
+            body = json.loads(request.content)
+            bodies.append(body)
+            if len(bodies) == 1:
+                return httpx.Response(200, json={"stop_reason": "tool_use", "usage": {},
+                                                 "content": [{"type": "tool_use", "id": "toolu_9", "name": "read_source", "input": {"path": "x"}}]})
+            return httpx.Response(200, json={"stop_reason": "tool_use", "usage": {},
+                                             "content": [{"type": "tool_use", "id": "toolu_2", "name": "save_setup_progress", "input": {}}]})
+
+        with self.client(handler) as client:
+            client.forcing_supported = False
+            response = client.chat.completions.create(model="claude", messages=[{"role": "user", "content": "u"}], tools=tools,
+                                                      tool_choice={"type": "function", "function": {"name": "save_setup_progress"}})
+        self.assertEqual([[tool["name"] for tool in body["tools"]] for body in bodies], [["save_setup_progress"]] * 2)
+        retry = bodies[1]["messages"]
+        self.assertEqual(retry[-2]["content"][0], {"type": "tool_use", "id": "toolu_9", "name": "read_source", "input": {"path": "x"}})
+        self.assertEqual((retry[-1]["content"][0]["type"], retry[-1]["content"][0]["tool_use_id"], retry[-1]["content"][0]["is_error"]), ("tool_result", "toolu_9", True))
+        self.assertIn("called a different tool", retry[-1]["content"][1]["text"])
+        self.assertEqual(response.choices[0].message.tool_calls[0].function.name, "save_setup_progress")
+        with self.client(handler) as client:
+            client.forcing_supported = False
+            bodies.clear()
+            client.chat.completions.create(model="claude", messages=[{"role": "user", "content": "u"}], tools=tools, tool_choice="required")
+        self.assertEqual(len(bodies[0]["tools"]), 3)
+
+    def test_string_encoded_container_arguments_are_decoded_using_the_tool_schema(self) -> None:
+        tools = [{"type": "function", "function": {"name": "save_setup_progress", "parameters": {
+            "type": "object", "properties": {"repositories": {"type": "array"}, "unresolved": {"type": "string"}, "offset": {"type": "integer"}}}}}]
+
+        def handler(request):
+            return httpx.Response(200, json={"stop_reason": "tool_use", "usage": {}, "content": [{"type": "tool_use", "id": "toolu_3", "name": "save_setup_progress",
+                                             "input": {"repositories": "[{\"repository_id\": \"r\"}]", "unresolved": "[]", "offset": "120"}}]})
+
+        with self.client(handler) as client:
+            response = client.chat.completions.create(model="claude", messages=[{"role": "user", "content": "u"}], tools=tools)
+        self.assertEqual(json.loads(response.choices[0].message.tool_calls[0].function.arguments),
+                         {"repositories": [{"repository_id": "r"}], "unresolved": "[]", "offset": 120})
 
     def test_other_errors_surface_as_openai_status_errors_for_the_retry_logic(self) -> None:
         def handler(request):

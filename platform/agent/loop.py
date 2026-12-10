@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import logging
 import re
 import threading
 import time
@@ -18,6 +19,10 @@ from platform.agent._common import _SOURCE_BATCH_BYTES, _CHECKPOINT_SOURCE_BYTES
 from platform.agent.instructions import INSTRUCTIONS
 from platform.agent.settings import AgentSettings, _sanitize, _json_text, _source_priority
 from platform.agent.tools import RepositoryTools, _strict_schema, _findings_schema, _findings_arguments, _analysis_payload, _merge_reassessment, analysis_tools, _checkpoint, _discard_superseded_drafts, _retry_delay
+
+
+class _NoProgress(RunnerError):
+    """A detected no-progress loop; ends the pass instead of being fed back to the model as a tool error."""
 
 def _request_completion(client, source_tools: RepositoryTools, progress, *, status: str | None = None,
                         heartbeat_interval: float = 20.0, **arguments):
@@ -197,12 +202,17 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
     unstructured_responses = 0
     invalid_finalizations = 0
     last_validation_error = None
+    last_source_error = None
+    checkpoint_error = None
+    checkpoint_error_count = 0
     rejected_results = set()
     source_calls = 0
     source_errors = 0
     checkpoints = 0
+    checkpoint_refusals = 0
     source_bytes = len(_json_text(initial["preloaded_sources"]).encode())
     completed_source_requests = set()
+    repeated_requests: dict[tuple, int] = {}
     output_limit = getattr(settings, "max_completion_tokens", None)
     request_options = {"max_completion_tokens": output_limit} if output_limit is not None else {}
     with settings.client() as client:
@@ -219,13 +229,18 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
                                 f"{used_tokens} reported tokens so far.")
             if last_validation_error:
                 request_progress += " Last result rejection: " + last_validation_error
+            if last_source_error:
+                request_progress += " Last tool failure: " + last_source_error
             if progress:
                 progress(request_progress)
             retry_progress = (lambda message: progress(request_progress + " " + message)) if progress else None
-            checkpoint_required = source_bytes >= _CHECKPOINT_SOURCE_BYTES
-            choice = {"type": "function", "function": {"name": "save_setup_progress"}} if checkpoint_required else "required"
+            checkpoint_required = source_bytes >= max(getattr(settings, "checkpoint_bytes", None) or 0, _CHECKPOINT_SOURCE_BYTES)
+            # Once a batch of raw source is in context the model must either compact it into a
+            # checkpoint or submit findings; further reads are refused until it does.
+            offered = ([tool for tool in definitions if tool["function"]["name"] in {"save_setup_progress", final_name}]
+                       if checkpoint_required else definitions)
             response = _request_completion(client, tools, retry_progress, status=request_progress, model=settings.model, messages=messages,
-                tools=definitions, tool_choice=choice, parallel_tool_calls=False, **request_options)
+                tools=offered, tool_choice="required", parallel_tool_calls=False, **request_options)
             if response.usage:
                 used_tokens += response.usage.total_tokens
                 if settings.token_limit is not None and used_tokens > settings.token_limit:
@@ -249,12 +264,22 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
                     "Plain text does not complete this task. Report unresolved requirements as blockers in the structured result."})
                 continue
             messages.append(message.model_dump(exclude_none=True))
+            if checkpoint_required and not any(call.function.name in {"save_setup_progress", final_name} for call in calls):
+                checkpoint_refusals += 1
+                if checkpoint_refusals >= 3:
+                    raise RunnerError("The model kept reading sources instead of saving the required setup checkpoint or submitting findings. "
+                                      "Analysis stopped before exhausting the step budget; no findings were accepted.")
+            else:
+                checkpoint_refusals = 0
             if len(calls) > 8:
                 for call in calls:
                     messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps({
                         "error": "No tools from this response were executed. Retry with at most 8 tools in one response."})})
                 continue
             batch_bytes = 0
+            repeated_this_turn: set[tuple] = set()
+            logging.info("Model step %d: %s", iteration + 1, ", ".join(
+                f"{call.function.name}({_sanitize(call.function.arguments or '')[:120]})" for call in calls))
             for call in calls:
                 arguments = None
                 try:
@@ -268,10 +293,19 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
                                                   "total_files": len(tools.setup_sources)}}
                         messages[:] = [messages[0], {"role": "user", "content": _json_text(base)}, messages[-1],
                                        {"role": "tool", "tool_call_id": call.id, "content": _json_text({"checkpoint": checkpoint,
-                                        "status": "Working notes saved, not validated findings. Older raw source was released; read it again when needed."})}]
+                                        "status": "Working notes saved, not validated findings. Older raw source was released from context, "
+                                                  "but every line you have already read (before or after any checkpoint) remains valid evidence "
+                                                  f"for {final_name} and later checkpoints; cite it by path and line without re-reading. "
+                                                  "Re-read only to establish a fact you do not have yet. Do not repeat searches or reads "
+                                                  "whose results are already recorded in these notes. "
+                                                  f"Call {final_name} as soon as the setup facts and repository coverage are supported. "
+                                                  f"{settings.max_calls - iteration - 1} model requests remain in this pass."})}]
                         completed_source_requests.clear()
+                        repeated_requests.clear()
                         source_bytes = 0
                         checkpoints += 1
+                        checkpoint_error = None
+                        checkpoint_error_count = 0
                         continue
                     if call.function.name == final_name:
                         if planning is not None:
@@ -302,6 +336,12 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
                         raise RunnerError("Save a compact setup checkpoint before reading another source batch, or submit complete final findings.")
                     identity = (call.function.name, json.dumps(arguments, sort_keys=True))
                     if identity in completed_source_requests:
+                        if identity not in repeated_this_turn:
+                            repeated_this_turn.add(identity)
+                            repeated_requests[identity] = repeated_requests.get(identity, 0) + 1
+                        if repeated_requests[identity] >= 3:
+                            raise _NoProgress("The model repeated the same already-answered source request three times. "
+                                              "Analysis stopped as a no-progress loop; no findings were accepted.")
                         output = {"already_returned": True, "message": "This identical source request already succeeded. "
                                   "Use its earlier result in this conversation or request a different file/range."}
                     else:
@@ -320,7 +360,10 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
                             source_bytes += size
                             completed_source_requests.add(identity)
                 except (RunnerError, TypeError, KeyError) as error:
+                    if isinstance(error, _NoProgress):
+                        raise
                     output = {"error": str(error) if isinstance(error, RunnerError) else "Invalid source-tool arguments."}
+                    logging.info("Model step %d: %s rejected: %s", iteration + 1, call.function.name, _sanitize(output["error"])[:300])
                     if call.function.name == final_name:
                         invalid_finalizations += 1
                         if not isinstance(error, RunnerError):
@@ -394,7 +437,20 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
                                               "Last validation failure: " + output["error"]) from None
                     else:
                         source_errors += 1
+                        last_source_error = _sanitize(f"{call.function.name}: {output['error']}")[:4000]
+                        if call.function.name == "save_setup_progress":
+                            if last_source_error == checkpoint_error:
+                                checkpoint_error_count += 1
+                            else:
+                                checkpoint_error = last_source_error
+                                checkpoint_error_count = 1
+                            if checkpoint_error_count >= 3:
+                                raise RunnerError("The model repeatedly failed to save its setup checkpoint. "
+                                                  "Analysis stopped without validated findings. Last tool failure: "
+                                                  + last_source_error) from None
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": _json_text(output)})
             _discard_superseded_drafts(messages, final_name)
     detail = " Last validation failure: " + last_validation_error if last_validation_error else ""
+    if last_source_error:
+        detail += " Last tool failure: " + last_source_error
     raise RunnerError("The analysis reached its step limit without valid findings." + detail)

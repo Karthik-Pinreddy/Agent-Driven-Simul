@@ -370,10 +370,25 @@ class SourceRedactionTests(unittest.TestCase):
         saved = _checkpoint(arguments, tools)
         self.assertNotIn("synthetic-source-password-624198", json.dumps(saved))
         self.assertEqual(saved["repositories"][0]["evidence"][0]["text"], "import os")
+        incomplete = {"repositories": arguments["repositories"]}
+        saved = _checkpoint(incomplete, tools)
+        self.assertIn("Unresolved questions were not provided", saved["unresolved"])
+        self.assertNotIn("unresolved", incomplete)
+        saved = _checkpoint({**arguments, "repositories": json.dumps(arguments["repositories"])}, tools)
+        self.assertEqual(len(saved["repositories"]), 2)
+        single_tools = RepositoryTools({repository: {"main.py": b"import os\n"}})
+        single_tools.call("read_file", {"repository_id": repository, "path": "main.py"})
+        single = {**arguments, "repositories": arguments["repositories"][0]}
+        self.assertEqual(len(_checkpoint(single, single_tools)["repositories"]), 1)
+        self.assertEqual(len(_checkpoint({**single, "repositories": json.dumps(single["repositories"])}, single_tools)["repositories"]), 1)
+        with self.assertRaisesRegex(RunnerError, "expected 'array', received str"):
+            _checkpoint({**arguments, "repositories": "not JSON"}, tools)
+        with self.assertRaisesRegex(RunnerError, "unresolved"):
+            _checkpoint({**arguments, "unresolved": None}, tools)
         with self.assertRaisesRegex(RunnerError, "every project repository"):
             _checkpoint({**arguments, "repositories": arguments["repositories"][:1]}, tools)
         arguments["repositories"][0]["evidence"][0]["line"] = 2
-        with self.assertRaisesRegex(RunnerError, "already read"):
+        with self.assertRaisesRegex(RunnerError, "Not delivered: main.py:2.*main.py:1"):
             _checkpoint(arguments, tools)
 
     def test_checkpoint_rejects_scanned_but_undelivered_evidence(self):
@@ -388,7 +403,7 @@ class SourceRedactionTests(unittest.TestCase):
         self.assertNotIn((repository, "main.py", 2), tools.delivered)
         checkpoint = {"repositories": [{"repository_id": repository, "notes": "Partial preview.",
                         "evidence": [{"path": "main.py", "line": 2}]}], "unresolved": ""}
-        with self.assertRaisesRegex(RunnerError, "already read"):
+        with self.assertRaisesRegex(RunnerError, "Not delivered: main.py:2.*main.py:1"):
             _checkpoint(checkpoint, tools)
 
     def test_draft_compaction_preserves_source_tool_protocol(self):
@@ -1426,7 +1441,7 @@ class ProjectResolutionTests(unittest.TestCase):
                        "notes": "Retain the app setup and exact configuration names from its evidence.",
                        "evidence": [{"path": "app.py", "line": 1}]}], "unresolved": ""}
         sequence = [("read_file", {"repository_id": self.repository, "path": "detail.txt"}),
-                    ("save_setup_progress", checkpoint),
+                    ("save_setup_progress", {"repositories": json.dumps(checkpoint["repositories"])}),
                     ("read_file", {"repository_id": self.repository, "path": "detail.txt"}),
                     ("save_setup_progress", checkpoint),
                     ("finish_analysis", model_findings(self.findings))]
@@ -1450,10 +1465,47 @@ class ProjectResolutionTests(unittest.TestCase):
         self.assertEqual(result["model_usage"]["checkpoints"], 2)
         self.assertEqual(source_tools.call_count, 2)
         self.assertEqual(result["model_usage"]["total_tokens"], 500)
-        self.assertEqual(requests[1]["tool_choice"]["function"]["name"], "save_setup_progress")
+        self.assertEqual(requests[1]["tool_choice"], "required")
+        self.assertEqual([tool["function"]["name"] for tool in requests[1]["tools"]], ["save_setup_progress", "finish_analysis"])
+        self.assertGreater(len(requests[0]["tools"]), 2)
+        self.assertIn("remains valid evidence for finish_analysis", requests[2]["messages"][-1]["content"])
+        self.assertIn("Unresolved questions were not provided", requests[2]["messages"][-1]["content"])
         self.assertNotIn("unneeded fixture detail", json.dumps(requests[2]["messages"]))
         self.assertIn("checkpoint", requests[2]["messages"][-1]["content"])
         self.assertLess(len(json.dumps(requests[2]["messages"])), len(json.dumps(requests[1]["messages"])))
+
+    def test_checkpoint_invalid_citation_can_be_corrected_using_delivered_examples(self):
+        from platform.setup_agent import AgentSettings, analyze
+
+        checkpoint = {"repositories": [{"repository_id": self.repository, "notes": "App setup.",
+                       "evidence": [{"path": "app.py", "line": 999}]}], "unresolved": ""}
+        requests = []
+
+        def create(**kwargs):
+            requests.append(copy.deepcopy(kwargs))
+            if len(requests) == 1:
+                name, arguments = "save_setup_progress", checkpoint
+            elif len(requests) == 2:
+                feedback = requests[-1]["messages"][-1]["content"]
+                self.assertIn("Not delivered: app.py:999", feedback)
+                self.assertIn("app.py:1", feedback)
+                corrected = copy.deepcopy(checkpoint)
+                corrected["repositories"][0]["evidence"][0]["line"] = 1
+                name, arguments = "save_setup_progress", corrected
+            else:
+                name, arguments = "finish_analysis", model_findings(self.findings)
+            message = ChatCompletionMessage(role="assistant", tool_calls=[{
+                "id": f"fixture-{len(requests)}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)}}])
+            return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls")],
+                                   usage=SimpleNamespace(total_tokens=100))
+
+        with patch.object(AgentSettings, "client") as factory:
+            factory.return_value.__enter__.return_value.chat.completions.create.side_effect = create
+            settings = AgentSettings("openai_compatible", "https://model.invalid/v1", "fixture", "fixture-key", "")
+            result = analyze(self.repositories, settings=settings)
+        self.assertEqual(result["model_usage"]["checkpoints"], 1)
+        self.assertEqual(result["model_usage"]["source_errors"], 1)
 
     def test_invalid_result_retries_keep_only_latest_draft(self):
         from platform.setup_agent import AgentSettings, analyze

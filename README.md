@@ -117,6 +117,7 @@ Optional operator budgets, also read from `.env` or the process environment:
 | `SANDBOX_MODEL_MAX_CALLS` | `96` | Maximum logical model requests per pass. HTTP 429 retries do not advance this counter. |
 | `SANDBOX_MODEL_TIMEOUT` | `1800` | Seconds allowed for one pass. One request waits at most 300 seconds, or less if the pass deadline is closer. |
 | `SANDBOX_MODEL_CONTEXT_BYTES` | `0` | No application conversation-byte cap. Bytes are not tokens. |
+| `SANDBOX_MODEL_CHECKPOINT_BYTES` | `48000` | Raw source bytes the model may hold before it must compact them into a `save_setup_progress` checkpoint or finish. Values below 48000 are raised to it. Large-context models (Claude, GPT-4.1 class) analyse real repositories in far fewer calls with `200000`; a small threshold makes them re-read the same files after every compaction. |
 | `SANDBOX_MODEL_MAX_INVALID_RESULTS` | `0` | No fixed cutoff for rejected final submissions. Validation is always enforced. |
 | `SANDBOX_DOCUMENTATION_HOSTS` | built-in public hosts | Optional comma-separated host allowlist for compatibility documents. An empty value disables lookup. |
 | `SANDBOX_GIT_TOKEN` | unset | Optional read-only token for private Git intake. Never commit it. |
