@@ -58,10 +58,24 @@ class AgentSettings:
         if not valid:
             raise RunnerError("The operator's model endpoint must be an HTTPS URL without embedded credentials or query parameters.")
         version_one = parsed.path.rstrip("/").endswith("/v1")
+        path = parsed.path.rstrip("/")
+        explicit = (configuration.get("SANDBOX_MODEL_PROVIDER") or "").strip().lower()
+        if explicit and explicit not in {"anthropic", "azure_openai", "openai_compatible"}:
+            raise RunnerError("SANDBOX_MODEL_PROVIDER must be anthropic, azure_openai, or openai_compatible.")
+        anthropic = explicit == "anthropic" or (not explicit and ("/anthropic" in path or parsed.hostname == "api.anthropic.com"))
+        if anthropic:
+            # Accept the resource root, .../anthropic, or a pasted .../anthropic/v1/messages URL; the client adds /v1/messages.
+            for suffix in ("/v1/messages", "/v1"):
+                if path.endswith(suffix):
+                    path = path[: -len(suffix)]
+            if parsed.hostname != "api.anthropic.com" and not path.endswith("/anthropic"):
+                path = path + "/anthropic"
+            endpoint = f"{parsed.scheme}://{parsed.netloc}{path}"
+            version = ""
         azure_endpoint = parsed.hostname.endswith((".openai.azure.com", ".openai.azure.us", ".openai.azure.cn"))
-        if azure_endpoint and not version_one and not version:
+        if not anthropic and azure_endpoint and not version_one and not version:
             raise RunnerError("This model endpoint requires an API version. Supply it or use the endpoint's /openai/v1 base URL.")
-        provider = "azure_openai" if version and not version_one else "openai_compatible"
+        provider = "anthropic" if anthropic else explicit or ("azure_openai" if version and not version_one else "openai_compatible")
         configured_hosts = configuration.get("SANDBOX_DOCUMENTATION_HOSTS")
         documentation_hosts = (DEFAULT_DOCUMENTATION_HOSTS if configured_hosts is None else
                                tuple(dict.fromkeys(host.strip().lower() for host in configured_hosts.split(",") if host.strip())))
@@ -91,6 +105,9 @@ class AgentSettings:
 
     def client(self):
         options = {"api_key": self.key, "timeout": 300.0, "max_retries": 0}
+        if self.provider == "anthropic":
+            from platform.agent.anthropic_client import AnthropicChatClient
+            return AnthropicChatClient(self.endpoint, self.key, timeout=300.0)
         if self.provider == "azure_openai":
             return AzureOpenAI(azure_endpoint=self.endpoint, api_version=self.api_version, **options)
         return OpenAI(base_url=self.endpoint, **options)

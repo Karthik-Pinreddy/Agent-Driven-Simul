@@ -117,22 +117,35 @@ class MockPolicyTests(unittest.TestCase):
     def test_plan_gains_a_wiremock_service_with_bindings_and_mapping_files(self):
         analysis = copy.deepcopy(self.findings)
         apply_mock_policy(analysis, None)
+        # A Redis client alongside the mocked service: each setting must keep its own owner and protocol.
+        analysis["components"][0]["dependencies"].append({"name": "Redis", "provisioning": "emulated", "reason": "Cache",
+                                                           "capabilities": ["cache"], "evidence": self.evidence})
+        analysis["components"][0]["input_requirements"]["REDIS_URL"] = {"type": "string", "required": True, "sensitive": False, "format": "http_url",
+                                                                        "reason": "Cache address", "binding": "environment", "provided_by": "platform",
+                                                                        "dependency": "Redis", "evidence": self.evidence}
+        analysis["emulator_containers"] = [{"service": "redis", "image": "redis:7.4.2-alpine", "port": 6379, "components": ["web"], "limitation": "Redis protocol only."}]
         plan = copy.deepcopy(self.plan)
-        # A model-authored mock container is replaced by the platform's WireMock service.
-        plan["profile"]["services"] = [{"name": "fake-openai", "image": "nginx:1.27-alpine", "fidelity": "mocked",
-                                        "readiness": {"probe": "tcp", "port": 80}}]
+        plan["profile"]["services"] = [{"name": "redis", "image": "redis:7.4.2-alpine", "fidelity": "emulated", "readiness": {"probe": "tcp", "port": 6379}},
+                                       {"name": "fake-openai", "image": "nginx:1.27-alpine", "fidelity": "mocked", "readiness": {"probe": "tcp", "port": 80}}]
+        plan["profile"]["applications"][0]["depends_on"] = ["redis"]
+        plan["dependency_bindings"] = [{"repository_id": self.repository, "component_id": "web", "dependency": "Redis", "target": "redis", "ports": {"service": 6379}}]
+        plan["platform_bindings"] = [{"repository_id": self.repository, "component_id": "web", "variable": "REDIS_URL", "target": "web",
+                                      "environment_variable": "REDIS_URL", "value": {"kind": "literal", "value": ""}}]
         plan["mock_routes"] = [{"dependency": "Azure OpenAI", "method": "GET", "path_pattern": "/custom/status", "status": 200, "json_body": {"ok": True}}]
         result = validate_plan(plan, analysis, self.repositories)
         services = {item["name"]: item for item in result["profile"]["services"]}
-        self.assertEqual(set(services), {"mock-azure-openai"})
+        self.assertEqual(set(services), {"redis", "mock-azure-openai"})
         self.assertEqual(services["mock-azure-openai"]["image"], "wiremock/wiremock:3.9.1")
         self.assertEqual(services["mock-azure-openai"]["readiness"]["probe"], "http")
         self.assertIn("mock-azure-openai", result["profile"]["applications"][0]["depends_on"])
         self.assertEqual(result["mock_bindings"], [{"repository_id": self.repository, "component_id": "web", "dependency": "Azure OpenAI",
                                                     "target": "mock-azure-openai", "pack": "azure_openai", "mode": "mock"}])
-        self.assertEqual(result["dependency_bindings"][0]["target"], "mock-azure-openai")
+        self.assertEqual({item["dependency"]: item["target"] for item in result["dependency_bindings"]}, {"Redis": "redis", "Azure OpenAI": "mock-azure-openai"})
         bound = {item["variable"]: item for item in result["platform_bindings"]}
         self.assertEqual(bound["AZURE_OPENAI_ENDPOINT"]["value"]["kind"], "endpoint")
+        self.assertEqual(bound["AZURE_OPENAI_ENDPOINT"]["value"]["dependency"], "Azure OpenAI", "a mocked setting is never rewired to the emulator")
+        self.assertEqual(bound["REDIS_URL"]["value"]["template"], "redis://{host}:{port}", "the Redis client gets its own scheme, not http")
+        self.assertEqual(bound["REDIS_URL"]["value"]["references"]["host"]["dependency"], "Redis")
         self.assertEqual(bound["AZURE_OPENAI_API_KEY"]["value"]["kind"], "credential", "a sensitive mock setting becomes a generated credential")
         self.assertEqual(bound["AZURE_OPENAI_API_VERSION"]["value"], {"kind": "literal", "value": "2024-10-21"})
         self.assertTrue(any("stand-in" in item for item in result["profile"]["review"]["limitations"]))

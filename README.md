@@ -98,10 +98,13 @@ SANDBOX_MODEL_API_VERSION=
 
 | Variable | Meaning |
 | --- | --- |
-| `SANDBOX_MODEL_ENDPOINT` | Approved HTTPS model API base URL. Use an Azure OpenAI or OpenAI-compatible chat base URL, not a project-management URL and not a full chat-completions request URL. |
-| `SANDBOX_MODEL_NAME` | Existing deployment or model name. It must support tool calling and strict structured outputs. |
+| `SANDBOX_MODEL_ENDPOINT` | Approved HTTPS model API base URL. Azure OpenAI or OpenAI-compatible chat base URL, or an Anthropic Messages endpoint (`https://<resource>.services.ai.azure.com/anthropic` for a Claude deployment in Microsoft Foundry, or `https://api.anthropic.com`). A pasted `.../anthropic/v1/messages` URL is normalised. Not a project-management URL and not a full chat-completions request URL. |
+| `SANDBOX_MODEL_NAME` | Existing deployment or model name. It must support tool calling; OpenAI-family models also need strict structured outputs. |
 | `SANDBOX_MODEL_API_KEY` | Operator credential. Enter it only in the ignored file or the controller process environment. |
-| `SANDBOX_MODEL_API_VERSION` | Required for a legacy versioned Azure OpenAI endpoint. Leave empty for an OpenAI-compatible `/v1` endpoint or an Azure `/openai/v1` endpoint. |
+| `SANDBOX_MODEL_API_VERSION` | Required for a legacy versioned Azure OpenAI endpoint. Leave empty for an OpenAI-compatible `/v1` endpoint, an Azure `/openai/v1` endpoint, or an Anthropic endpoint. |
+| `SANDBOX_MODEL_PROVIDER` | Optional override: `anthropic`, `azure_openai`, or `openai_compatible`. Normally detected from the endpoint. |
+
+Claude deployments reached through Foundry may reject forced tool choice; the platform detects that once per pass and steers the model through instructions instead. Analysis still requires the model to answer with tool calls.
 
 This model connection belongs to the operator. It is not an application setting and it is not injected into the uploaded project.
 

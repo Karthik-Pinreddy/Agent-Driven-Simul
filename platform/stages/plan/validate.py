@@ -620,6 +620,11 @@ def _service_seeds(seeds: object, profile: dict, repositories: dict[str, dict[st
             raise RunnerError(f"The platform has no loader for a {path.rsplit('.', 1)[-1] if '.' in path else ''} fixture in {service_id}. "
                               "Supported: SQL for postgres/mysql/mssql, json/ndjson/js for mongo, redis command files, cql, cypher, RabbitMQ definitions, Elasticsearch _bulk ndjson.")
         full = next((f"repositories/{repository}/{path}" for repository, files in repositories.items() if path in files), None)
+        if full is None and path.startswith("repositories/"):
+            # The planner may write the container path it is told to use elsewhere; accept it when it names an uploaded file.
+            parts = path.split("/", 2)
+            if len(parts) == 3 and parts[1] in repositories and parts[2] in repositories[parts[1]]:
+                full = path
         if full is None:
             candidates = [f"repositories/{repository}/{candidate}" for repository, files in repositories.items()
                           for candidate in files if candidate.endswith("/" + path)]
@@ -743,19 +748,19 @@ def _start_directory(application_dir: str, start: list, files: dict[str, bytes])
 
 
 def _platform_constraint_error(value: object, requirement: dict) -> str | None:
-    """A local emulator address is http even when the source asked for https."""
+    """A local emulator address keeps the client's protocol (redis://, http://, amqp://) even when the finding guessed https_url."""
     message = input_value_error(value, requirement)
-    if message is None or requirement.get("format") != "https_url" or not _local_emulator_url(value):
+    if message is None or requirement.get("format") not in {"http_url", "https_url"} or not _local_emulator_url(value):
         return message
-    return input_value_error(value, {**requirement, "format": "http_url"})
+    return input_value_error(value, {key: item for key, item in requirement.items() if key != "format"})
 
 
 def _local_emulator_url(value: object) -> bool:
-    if not isinstance(value, str) or not value.startswith("http://"):
+    if not isinstance(value, str) or "://" not in value:
         return False
     parsed = urlsplit(value)
     host = parsed.hostname or ""
-    return bool(host) and "." not in host and not parsed.username and not parsed.password
+    return bool(parsed.scheme) and bool(host) and "." not in host and not parsed.username and not parsed.password
 
 
 def plan_view(plan: dict | None) -> dict | None:

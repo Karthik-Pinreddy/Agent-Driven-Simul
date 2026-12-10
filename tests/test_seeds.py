@@ -31,6 +31,8 @@ class ServiceSeedTests(unittest.TestCase):
         self.assertEqual(seeds, [{"service": "postgres", "path": f"repositories/{'a' * 32}/seed/incident.sql", "target": "emu-postgres", "database": "orders"}])
         self.assertEqual(_service_seeds([{"service": "postgres", "path": "incident.sql"}], profile, repositories)[0]["target"], "emu-postgres",
                          "a unique basename resolves to its uploaded path")
+        self.assertEqual(_service_seeds([{"service": "postgres", "path": f"repositories/{'a' * 32}/seed/incident.sql"}], profile, repositories)[0]["path"],
+                         f"repositories/{'a' * 32}/seed/incident.sql", "the container-style path the planner uses elsewhere is accepted")
         for bad in ([{"service": "mysql", "path": "seed/incident.sql"}], [{"service": "postgres", "path": "missing.sql"}],
                     [{"service": "postgres", "path": "notes.txt"}], [{"service": "postgres"}]):
             with self.subTest(bad=bad), self.assertRaises(RunnerError):

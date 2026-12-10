@@ -86,8 +86,30 @@ def _component_emulators(analysis: dict, component_id: str) -> list[dict]:
     return found
 
 
+_PROTOCOL_SCHEMES = {
+    "redis": "redis", "valkey": "redis", "memcached": "memcached", "postgres": "postgresql", "mysql": "mysql", "mssql": "mssql",
+    "mongo": "mongodb", "rabbitmq": "amqp", "kafka": "kafka", "nats": "nats", "mqtt": "mqtt", "activemq": "tcp", "neo4j": "bolt",
+    "cassandra": "cassandra", "qdrant": "http", "milvus": "http", "elasticsearch": "http", "opensearch": "http", "solr": "http",
+    "couchdb": "http", "dynamodb": "http", "localstack": "http", "s3": "http", "blob": "http", "queue": "http", "table": "http",
+    "cosmos": "http", "servicebus": "amqp", "eventhubs": "amqp", "firebase": "http", "keycloak": "http", "smtp": "smtp",
+    "wiremock": "http", "mockserver": "http",
+}
+
+
+def url_scheme(emulator: dict) -> str:
+    """The scheme a client URL for this emulator must carry. A Redis client rejects http://."""
+    return _PROTOCOL_SCHEMES.get(str(emulator.get("id") or ""), "http")
+
+
 def _running_emulator(variable: str, requirement: dict, identity: tuple, local_dependencies: dict, analysis: dict) -> tuple[dict, str, dict] | None:
     """The emulator container already planned for this component, when the source uses one client."""
+    dependency_name = requirement.get("dependency")
+    if dependency_name:
+        # A setting that belongs to a mocked or external dependency is never rewired to an emulator.
+        owner = next((item for component in analysis.get("components") or [] if component.get("component_id") == identity[1]
+                      for item in component.get("dependencies") or [] if item.get("name") == dependency_name), None)
+        if owner is not None and owner.get("provisioning") not in {"local", "emulated"}:
+            return None
     found = _component_emulators(analysis, identity[1])
     if len(found) != 1:
         return None
@@ -123,10 +145,11 @@ def _fill_from_running_emulator(binding: dict, requirement: dict, identity: tupl
     if not address:
         return False
     references = {"host": {"kind": "host", "dependency": dependency_name}}
-    template = "http://{host}" if not variable.endswith("HOST") and requirement.get("format") != "hostname" else "{host}"
-    if port and template.startswith("http"):
+    scheme = url_scheme(emulator)
+    template = scheme + "://{host}" if not variable.endswith("HOST") and requirement.get("format") != "hostname" else "{host}"
+    if port and "://" in template:
         references["port"] = {"kind": "port", "dependency": dependency_name, "port": "service"}
-        template = "http://{host}:{port}"
+        template = scheme + "://{host}:{port}"
     binding["value"] = {"kind": "template", "template": template, "references": references}
     return True
 
