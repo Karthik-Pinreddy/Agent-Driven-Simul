@@ -20,7 +20,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 330px; overflo
 #status .failure-reason { display: block; margin-top: .45rem; white-space: pre-wrap; }
 #status.error { background: #fff0ef; color: #9c2520; border-left: 4px solid #9c2520; }
 #status:not([hidden]) { margin-bottom: 1rem; }
-#analysis-progress { margin: .35rem 0 0; color: #52647a; font-size: .9rem; line-height: 1.45; }
+.operation-progress { margin: .75rem 0; color: #52647a; font-size: .9rem; line-height: 1.45; }
+.operation-progress progress { display: block; width: min(100%, 32rem); height: .6rem; accent-color: #215b96; }
+.operation-progress p { margin: .4rem 0; overflow-wrap: anywhere; }
 .session { border-top: 1px solid #dce4ef; padding: 1rem 0; }
 .session h3 { margin: .2rem 0; overflow-wrap: anywhere; } .session p { margin: .45rem 0; overflow-wrap: anywhere; }
 .badge { font-size: .8rem; padding: .15rem .5rem; background: #e4edf7; border-radius: 4px; margin-left: .5rem; }

@@ -12,6 +12,7 @@ from openai.types.chat import ChatCompletionMessage
 
 from platform.controller import Controller
 from platform.errors import ReviewError, RunnerError
+from platform.profile import MAX_ENVIRONMENT_ENTRIES
 from platform.project_inputs import _evidence_text, validate_analysis
 from platform.project_plan import execution_targets
 from platform.setup_agent import AgentSettings, RepositoryTools, _request_completion, analyze
@@ -65,6 +66,13 @@ def _findings(repository: str, components: list[dict]) -> dict:
 
 
 class SettingFactTests(unittest.TestCase):
+    def test_powershell_local_variables_are_not_environment_settings(self):
+        source = b'$testPath = "tests"\n$choice = $env:API_TOKEN\n$value = ${env:SERVICE_URL}\n'
+        facts = inspect_source("start.ps1", source)
+        self.assertEqual(set(facts.settings), {"API_TOKEN", "SERVICE_URL"})
+        shell = inspect_source("start.sh", b'echo "$SERVICE_URL"\n')
+        self.assertIn("SERVICE_URL", shell.settings)
+
     def test_common_stacks_report_defaults_and_file_settings_separately(self):
         java = inspect_source("Worker.java", b'queue = @Value("${QUEUE_NAME:local}");\nSystem.getenv("ACCOUNT");\n')
         self.assertTrue(java.settings["QUEUE_NAME"].has_default)
@@ -228,7 +236,7 @@ class OptionalSettingTests(unittest.TestCase):
             f"SET_{index}": {"type": "string", "required": True, "sensitive": False, "reason": "Listed.",
                              "binding": "environment", "provided_by": "team", "dependency": None,
                              "evidence": [{"path": "app.py", "line": 1}]}
-            for index in range(64)}
+            for index in range(MAX_ENVIRONMENT_ENTRIES)}
         worker = _component(repository, "worker", "OTHER", 1, "worker.py")
         worker["input_requirements"] = {}
         findings = _findings(repository, [web, worker])
@@ -255,10 +263,20 @@ class OptionalSettingTests(unittest.TestCase):
         self.assertEqual(recorded["evidence"], [{"path": "services/store.py", "line": 2}])
         self.assertIn("services/store.py", findings["components"][0]["entrypoints"])
 
+    def test_test_runner_scripts_are_not_added_as_application_entrypoints(self):
+        repository = "a" * 32
+        files = {repository: {"main.py": b"print('start')\n",
+                              "run_correct_tests.ps1": b'$env:TEST_TOKEN\n'}}
+        findings = _findings(repository, [_component(repository, "api", "OTHER", 1, "main.py")])
+        findings["components"][0]["input_requirements"] = {}
+        SourceEvidence(files).verify_findings(findings)
+        self.assertEqual(findings["components"][0]["entrypoints"], ["main.py"])
+        self.assertNotIn("TEST_TOKEN", findings["components"][0]["input_requirements"])
+
     def test_a_defaulted_setting_is_not_required_when_the_input_list_is_full(self):
         repository = "d" * 32
         requirements = {}
-        for index in range(64):
+        for index in range(MAX_ENVIRONMENT_ENTRIES):
             requirements[f"SET_{index}"] = {
                 "type": "string", "required": True, "sensitive": False, "reason": "Listed.",
                 "binding": "environment", "provided_by": "team", "dependency": None,
@@ -270,6 +288,18 @@ class OptionalSettingTests(unittest.TestCase):
         files = {repository: {"app.py": b"import os\nvalue = os.getenv('EXTRA', 'no')\n"}}
         SourceEvidence(files).verify_findings(findings)
         self.assertNotIn("EXTRA", findings["components"][0]["input_requirements"])
+
+    def test_verified_settings_are_recorded_beyond_the_old_64_input_limit(self):
+        from platform.agent.tools import _analysis_payload
+
+        repository = "d" * 32
+        source = "import os\n" + "".join(f"os.getenv('SETTING_{index}')\n" for index in range(83))
+        files = {repository: {"app.py": source.encode()}}
+        component = _component(repository, "app", "SETTING_0", 2)
+        findings = validate_analysis(_findings(repository, [component]), files)
+        SourceEvidence(files).verify_findings(findings)
+        self.assertEqual(len(findings["components"][0]["input_requirements"]), 83)
+        validate_analysis(_analysis_payload(findings), files)
 
 
 class ComponentReviewTests(unittest.TestCase):
@@ -315,6 +345,39 @@ class ComponentReviewTests(unittest.TestCase):
         self.assertEqual(calls["count"], 2)
         requirements = {component["component_id"]: set(component["input_requirements"]) for component in result["components"]}
         self.assertEqual(requirements, {"web": {"APP_SECRET"}, "worker": {"WORKER_TOKEN"}})
+        self.assertEqual(result["model_usage"]["result_corrections"], 1)
+
+    def test_analysis_reserves_steps_for_submission_and_correction(self):
+        calls = []
+        valid = model_findings(_findings(self.repository, [self.web]))
+        files = {self.repository: {"app.py": self.files[self.repository]["app.py"]}}
+
+        def create(**kwargs):
+            calls.append([tool["function"]["name"] for tool in kwargs["tools"]])
+            step = len(calls)
+            if step <= 8:
+                name = "read_file"
+                arguments = {"repository_id": self.repository, "path": "app.py", "start_line": step, "end_line": step}
+            else:
+                name = "finish_analysis"
+                arguments = dict(valid)
+                if step == 9:
+                    arguments["unexpected"] = "invalid"
+            message = ChatCompletionMessage(role="assistant", tool_calls=[{
+                "id": f"call-{step}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }])
+            return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls")],
+                                   usage=SimpleNamespace(total_tokens=10))
+
+        with patch.object(AgentSettings, "client") as factory:
+            factory.return_value.__enter__.return_value.chat.completions.create.side_effect = create
+            settings = AgentSettings("openai_compatible", "https://model.invalid/v1", "fixture", "fixture-key", "",
+                                     max_calls=12, timeout=30)
+            result = analyze(files, settings=settings)
+        self.assertIn("read_file", calls[7])
+        self.assertEqual(calls[8], ["finish_analysis"])
+        self.assertEqual(calls[9], ["finish_analysis"])
         self.assertEqual(result["model_usage"]["result_corrections"], 1)
 
 

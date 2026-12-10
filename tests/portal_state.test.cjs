@@ -36,6 +36,49 @@ test('analysis completion clears the busy status and error styling', () => {
   assert.equal(status.error, false);
 });
 
+test('progress waits for historical timing instead of treating a request budget as completion', () => {
+  const progress = context.operationProgress({state: 'analyzing', operation_started_at: 100}, 130000, []);
+  assert.equal(progress.elapsed, 30);
+  assert.equal(progress.percent, null);
+  assert.equal(progress.remaining, null);
+});
+
+test('progress uses the median completed duration and never claims completion early', () => {
+  const project = {state: 'planning', operation_started_at: 100};
+  const progress = context.operationProgress(project, 130000, [120, 60, 90]);
+  assert.equal(progress.estimate, 90);
+  assert.equal(progress.percent, 33);
+  assert.equal(progress.remaining, 60);
+  const overdue = context.operationProgress(project, 220000, [90]);
+  assert.equal(overdue.percent, null);
+  assert.equal(overdue.remaining, null);
+  assert.equal(context.operationProgress({state: 'plan_ready'}, 220000, [90]), null);
+});
+
+test('timing history records completed operations separately and ignores failures', () => {
+  let history = {active: {}, samples: {}};
+  history = context.updateTimingHistory(history, {project_id: 'p', state: 'analyzing', operation_started_at: 100});
+  history = context.updateTimingHistory(history, {project_id: 'p', state: 'analyzing', operation_started_at: 100, updated_at: 110});
+  history = context.updateTimingHistory(history, {project_id: 'p', state: 'analyzed', updated_at: 160});
+  assert.deepEqual(Array.from(history.samples.analyzing), [60]);
+  assert.equal(history.active.p, undefined);
+  history = context.updateTimingHistory(history, {project_id: 'p', state: 'planning', operation_started_at: 200});
+  history = context.updateTimingHistory(history, {project_id: 'p', state: 'plan_failed', updated_at: 230});
+  assert.equal(history.samples.planning, undefined);
+  history = context.updateTimingHistory(history, {project_id: 'p', state: 'provisioning', operation_started_at: 300});
+  history = context.updateTimingHistory(history, {project_id: 'p', state: 'environment_prepared', updated_at: 390});
+  assert.deepEqual(Array.from(history.samples.provisioning), [90]);
+  history = context.updateTimingHistory(history, {project_id: 'p', state: 'analyzing', operation_started_at: 400});
+  history = context.updateTimingHistory(history, {project_id: 'p', state: 'blocked', error: 'failed', updated_at: 450});
+  assert.deepEqual(Array.from(history.samples.analyzing), [60]);
+});
+
+test('formatting progress durations remains readable across minute and hour boundaries', () => {
+  assert.equal(context.formatDuration(30), '30s');
+  assert.equal(context.formatDuration(90), '1m 30s');
+  assert.equal(context.formatDuration(3660), '1h 1m');
+});
+
 test('required team inputs are a completed analysis, not a busy state', () => {
   const status = context.projectStatus({state: 'needs_inputs'});
   assert.equal(status.text, 'Source analysis complete. Waiting for required inputs.');

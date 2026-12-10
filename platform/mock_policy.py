@@ -57,8 +57,12 @@ def chosen_upstreams(inputs: dict | None) -> dict[tuple[str, str, str], str]:
 
 def apply_mock_policy(analysis: dict, inputs: dict | None = None) -> bool:
     """Set each switchable dependency to mock, record, or real and move its settings' ownership accordingly. Returns True on change."""
+    from platform.project_inputs import external_required
+
     modes = chosen_modes(inputs)
     before = copy.deepcopy(analysis.get("components"))
+    before_blockers = list(analysis.get("blockers") or [])
+    resolved_blockers = set()
     for component in analysis.get("components") or []:
         requirements = component.get("input_requirements") or {}
         for dependency in component.get("dependencies") or []:
@@ -69,6 +73,8 @@ def apply_mock_policy(analysis: dict, inputs: dict | None = None) -> bool:
             dependency["simulation"] = mode
             dependency["external_provisioning"] = "external"
             dependency["provisioning"] = "external" if mode == "real" else "mocked"
+            if mode != "real" or external_required(dependency):
+                resolved_blockers.add(f"Resolve dependency {component['component_id']}/{dependency['name']} before requesting inputs.")
             for name, requirement in requirements.items():
                 if not isinstance(requirement, dict) or requirement.get("dependency") != dependency["name"]:
                     continue
@@ -81,7 +87,9 @@ def apply_mock_policy(analysis: dict, inputs: dict | None = None) -> bool:
                     requirement["provided_by"] = "team"
                     if requirement.get("status") == "platform_planned":
                         requirement["status"] = "missing"
-    return before != analysis.get("components")
+    if "blockers" in analysis:
+        analysis["blockers"] = [blocker for blocker in before_blockers if blocker not in resolved_blockers]
+    return before != analysis.get("components") or before_blockers != analysis.get("blockers", [])
 
 
 def external_service_answers(analysis: dict, inputs: dict | None) -> list[dict]:

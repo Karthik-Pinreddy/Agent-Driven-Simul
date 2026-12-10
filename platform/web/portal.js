@@ -11,6 +11,7 @@ let selectedSession = null;
 let signedIn = false;
 let refreshing = false;
 let sessionRevision = '';
+let timingHistory = {active: {}, samples: {}};
 
 function displayedFindings(data) {
   const ready = data.findings;
@@ -105,6 +106,85 @@ function projectStatus(data) {
   return text ? {text, detail, error: failed || data.state === 'blocked'} : null;
 }
 
+function operationProgress(data, now, samples) {
+  if (!['analyzing', 'planning', 'provisioning'].includes(data.state)) return null;
+  const started = Number(data.operation_started_at);
+  if (!Number.isFinite(started) || started <= 0) return {elapsed: null, percent: null, remaining: null, estimate: null};
+  const elapsed = Math.max(0, Math.floor(now / 1000 - started));
+  const durations = (Array.isArray(samples) ? samples : []).filter(value => Number.isFinite(value) && value > 0 && value <= 86400).sort((a, b) => a - b);
+  if (!durations.length) return {elapsed, percent: null, remaining: null, estimate: null};
+  const middle = Math.floor(durations.length / 2);
+  const estimate = durations.length % 2 ? durations[middle] : (durations[middle - 1] + durations[middle]) / 2;
+  return {elapsed, estimate, percent: elapsed < estimate ? Math.min(99, Math.floor(elapsed * 100 / estimate)) : null,
+    remaining: elapsed < estimate ? Math.ceil(estimate - elapsed) : null};
+}
+
+function updateTimingHistory(history, data) {
+  const active = {...(history.active || {})};
+  const samples = {...(history.samples || {})};
+  const id = data.project_id;
+  if (!id) return {active, samples};
+  const busy = ['analyzing', 'planning', 'provisioning'].includes(data.state);
+  const started = Number(data.operation_started_at);
+  if (busy && Number.isFinite(started) && started > 0) {
+    active[id] = {state: data.state, started};
+  } else if (!busy && active[id]) {
+    const operation = active[id];
+    const success = {analyzing: ['analyzed', 'needs_inputs', 'blocked'], planning: ['plan_ready'],
+      provisioning: ['environment_prepared']};
+    const duration = Number(data.updated_at) - operation.started;
+    if (!data.error && (success[operation.state] || []).includes(data.state) &&
+      Number.isFinite(duration) && duration > 0 && duration <= 86400) {
+      samples[operation.state] = [...(Array.isArray(samples[operation.state]) ? samples[operation.state] : []), duration].slice(-10);
+    }
+    delete active[id];
+  }
+  return {active, samples};
+}
+
+function formatDuration(seconds) {
+  const value = Math.max(0, Math.round(seconds));
+  const hours = Math.floor(value / 3600);
+  const minutes = Math.floor(value % 3600 / 60);
+  const remainder = value % 60;
+  return hours ? `${hours}h ${minutes}m` : minutes ? `${minutes}m ${remainder}s` : `${remainder}s`;
+}
+
+function timingStorageKey() {
+  return `sandbox-operation-timing-v1:${element('identity').textContent}`;
+}
+
+function restoreTimingHistory() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(timingStorageKey()) || '{}');
+    timingHistory = {active: stored.active && typeof stored.active === 'object' ? stored.active : {},
+      samples: stored.samples && typeof stored.samples === 'object' ? stored.samples : {}};
+  } catch { timingHistory = {active: {}, samples: {}}; }
+}
+
+function rememberTiming(data) {
+  timingHistory = updateTimingHistory(timingHistory, data);
+  try { localStorage.setItem(timingStorageKey(), JSON.stringify(timingHistory)); } catch {}
+}
+
+function renderOperationProgress(data) {
+  const timing = operationProgress(data, Date.now(), timingHistory.samples[data.state]);
+  const target = data.state === 'analyzing' ? 'analysis' : 'setup';
+  for (const name of ['analysis', 'setup']) element(`${name}-progress`).hidden = !timing || name !== target;
+  if (!timing) return;
+  const bar = element(`${target}-progress-bar`);
+  bar.setAttribute('aria-label', data.state === 'analyzing' ? 'Estimated analysis progress' :
+    data.state === 'planning' ? 'Estimated setup plan progress' : 'Estimated environment creation progress');
+  if (timing.percent === null) bar.removeAttribute('value');
+  else bar.value = timing.percent;
+  const elapsed = timing.elapsed === null ? 'Elapsed time unavailable' : `Elapsed: ${formatDuration(timing.elapsed)}`;
+  const estimate = timing.estimate === null ? 'Estimate unavailable until a previous run completes' :
+    timing.remaining === null ? `Typical duration: ${formatDuration(timing.estimate)} | Taking longer than previous runs | Time left unavailable` :
+      `Estimated ${timing.percent}% | Estimated total: ${formatDuration(timing.estimate)} | About ${formatDuration(timing.remaining)} left`;
+  element(`${target}-progress-meta`).textContent = `${elapsed} | ${estimate}`;
+  element(`${target}-progress-detail`).textContent = data.progress || '';
+}
+
 function message(text, error = false, detail = '') {
   const status = element('status');
   status.replaceChildren();
@@ -195,7 +275,8 @@ function resetIntake() {
   element('revise-plan').hidden = true;
   element('delete-environment').hidden = true;
   element('approve-plan').checked = false;
-  element('analysis-progress').textContent = '';
+  element('analysis-progress').hidden = true;
+  element('setup-progress').hidden = true;
   element('plan-summary').replaceChildren();
   element('input-errors').replaceChildren();
   element('input-errors').hidden = true;
@@ -231,6 +312,7 @@ async function importSources() {
 }
 function showProject(data, replaceInputs = true) {
   project = data;
+  rememberTiming(data);
   const projectUrl = new URL(location.href);
   projectUrl.searchParams.set('project', data.project_id);
   history.replaceState(null, '', projectUrl.pathname + projectUrl.search);
@@ -241,8 +323,7 @@ function showProject(data, replaceInputs = true) {
   const status = projectStatus(data);
   if (status) message(status.text, status.error, status.detail);
   else message('');
-  element('analysis-progress').hidden = true;
-  element('analysis-progress').textContent = '';
+  renderOperationProgress(data);
   const findings = displayedFindings(data);
   element('findings-json').value = findings ? JSON.stringify(findings, null, 2) : '';
   if (replaceInputs) {
@@ -294,6 +375,7 @@ async function loadIdentity() {
   const data = await request('/api/me');
   signedIn = true;
   element('identity').textContent = data.user;
+  restoreTimingHistory();
   agent = data.agent || {configured: false};
   element('login-panel').hidden = true;
   element('workspace').hidden = false;
@@ -662,3 +744,4 @@ element('evidence-form').addEventListener('submit', event => {
 });
 loadIdentity().catch(error => { message(error.message); });
 setInterval(() => { if (signedIn) { action(refresh); action(refreshProject); } }, 5000);
+setInterval(() => { if (signedIn && project) renderOperationProgress(project); }, 1000);

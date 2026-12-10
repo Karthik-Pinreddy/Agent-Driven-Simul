@@ -27,6 +27,22 @@ def manual_profile() -> dict:
 
 
 class ProfileTests(unittest.TestCase):
+    def test_environment_limit_matches_the_plan_schema(self) -> None:
+        from jsonschema import Draft202012Validator
+        from platform.profile import MAX_ENVIRONMENT_ENTRIES
+        from platform.stages.plan.schema import COMPONENT_PROPERTIES
+
+        profile = manual_profile()
+        environment = {f"SETTING_{index}": "value" for index in range(MAX_ENVIRONMENT_ENTRIES)}
+        profile["applications"][0]["environment"] = environment
+        self.assertEqual(len(ProjectProfile.parse(profile).applications[0].environment), MAX_ENVIRONMENT_ENTRIES)
+        validator = Draft202012Validator(COMPONENT_PROPERTIES["environment"])
+        self.assertTrue(validator.is_valid(environment))
+        environment["EXTRA"] = "value"
+        self.assertFalse(validator.is_valid(environment))
+        with self.assertRaises(ProfileError):
+            ProjectProfile.parse(profile)
+
     def test_http_readiness_probe_is_a_platform_get_not_a_command(self) -> None:
         profile = manual_profile()
         profile["applications"][0]["readiness"] = [{"probe": "http", "port": 8080, "path": "/health", "status": [200, 204], "timeout": 60}]

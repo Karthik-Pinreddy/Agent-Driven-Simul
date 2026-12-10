@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from platform import ROOT
 from platform.errors import RunnerError
-from platform.sources import MAX_FILE, SourceStore, read_repository, read_zip
+from platform.sources import MAX_FILE, ProjectStore, SourceStore, read_repository, read_zip
 
 
 def zip_bytes(files: dict[str, bytes]) -> bytes:
@@ -25,6 +25,29 @@ def zip_bytes(files: dict[str, bytes]) -> bytes:
 
 
 class SourceTests(unittest.TestCase):
+    def test_operation_start_survives_progress_updates_and_resets_on_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sources = SourceStore(root / "sources", root / "state.sqlite3")
+            source = sources.create("alice", {"app.py": b"print('ok')\n"}, {"kind": "zip"})
+            projects = ProjectStore(sources)
+            project = projects.create("alice", "Project", [source["source_id"]])
+            with patch("platform.sources.time.time", return_value=100):
+                project = projects.update(project["project_id"], "alice", project["revision"], {"state": "analyzing"})
+            self.assertEqual(project["operation_started_at"], 100)
+            with patch("platform.sources.time.time", return_value=120):
+                project = projects.update(project["project_id"], "alice", project["revision"], {"progress": "Working"})
+            self.assertEqual(project["operation_started_at"], 100)
+            self.assertEqual(projects.get(project["project_id"], "alice")["operation_started_at"], 100)
+            project = projects.update(project["project_id"], "alice", project["revision"], {"state": "analysis_failed"})
+            self.assertNotIn("operation_started_at", project)
+            with patch("platform.sources.time.time", return_value=200):
+                project = projects.update(project["project_id"], "alice", project["revision"], {"state": "analyzing"})
+            self.assertEqual(project["operation_started_at"], 200)
+            with patch("platform.sources.time.time", return_value=300):
+                project = projects.update(project["project_id"], "alice", project["revision"], {"state": "planning"})
+            self.assertEqual(project["operation_started_at"], 300)
+
     def test_zip_wrapper_is_removed_and_secrets_are_excluded(self) -> None:
         result = read_zip(zip_bytes({"repo-main/app.py": b"app", "repo-main/.env": b"secret",
                                      "repo-main/.git/config": b"secret", "repo-main/node_modules/file.js": b"generated"}))

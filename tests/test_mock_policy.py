@@ -61,6 +61,36 @@ class MockPolicyTests(unittest.TestCase):
         self.plan = {"summary": "Setup", "profile": profile, "generated_files": {}, "input_bindings": [],
                      "platform_bindings": [], "dependency_bindings": [], "local_secrets": [], "blockers": []}
 
+    def test_mocked_dependency_clears_only_its_generated_blocker(self):
+        findings = copy.deepcopy(self.findings)
+        findings["blockers"] = ["Resolve dependency web/Azure OpenAI before requesting inputs.",
+                                "Resolve dependency web/Other before requesting inputs.",
+                                "A separate setup issue remains."]
+        self.assertTrue(apply_mock_policy(findings))
+        self.assertEqual(findings["blockers"], ["Resolve dependency web/Other before requesting inputs.",
+                                                "A separate setup issue remains."])
+        self.assertFalse(apply_mock_policy(findings))
+
+    def test_resolved_mock_does_not_leave_the_project_blocked(self):
+        findings = copy.deepcopy(self.findings)
+        findings["blockers"] = ["Resolve dependency web/Azure OpenAI before requesting inputs."]
+        project = self.controller.projects.update(self.project["project_id"], "audit", 1, {"state": "analyzing"})
+        with patch("platform.controller.analyze", return_value=findings):
+            self.controller._analyze_project("audit", project, object())
+        saved = self.controller.project("audit", project["project_id"])
+        self.assertEqual(saved["state"], "analyzed")
+        self.assertEqual(saved["analysis"]["blockers"], [])
+
+    def test_unassessed_real_service_keeps_its_generated_blocker(self):
+        findings = copy.deepcopy(self.findings)
+        findings["components"][0]["dependencies"][0].pop("local_assessment")
+        blocker = "Resolve dependency web/Azure OpenAI before requesting inputs."
+        findings["blockers"] = [blocker]
+        inputs = {"setup": {"external_services": [{"repository_id": self.repository, "component_id": "web",
+                                                    "dependency": "Azure OpenAI", "mode": "real"}]}}
+        apply_mock_policy(findings, inputs)
+        self.assertEqual(findings["blockers"], [blocker])
+
     def test_external_dependencies_are_mocked_by_default_and_switchable_to_real(self):
         analysis = copy.deepcopy(self.findings)
         self.assertEqual([item["dependency"] for item in mockable_dependencies(analysis)], ["Azure OpenAI"])

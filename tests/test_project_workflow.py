@@ -1,9 +1,11 @@
 import copy
+import io
 import json
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -99,6 +101,43 @@ class AgentBudgetTests(unittest.TestCase):
                 self.settings({"SANDBOX_MODEL_TOKEN_LIMIT": value})
             self.assertNotIn("invalid-private-value", str(caught.exception))
 
+    def test_model_access_check_uses_configured_client_without_printing_secrets(self):
+        import check_model_access
+
+        settings = self.settings()
+        output = io.StringIO()
+        with patch.object(check_model_access.AgentSettings, "load", return_value=settings), \
+                patch.object(check_model_access.AgentSettings, "client") as factory, redirect_stdout(output):
+            self.assertEqual(check_model_access.main([]), 0)
+        factory.return_value.__enter__.return_value.chat.completions.create.assert_called_once()
+        self.assertIn("accepted", output.getvalue())
+        self.assertNotIn("synthetic-key", output.getvalue())
+
+    def test_model_access_check_reports_status_without_provider_error_body(self):
+        import check_model_access
+
+        settings = self.settings()
+        response = httpx.Response(404, request=httpx.Request("POST", "https://model.invalid"))
+        error = APIStatusError("synthetic-private-value", response=response, body=None)
+        output = io.StringIO()
+        with patch.object(check_model_access.AgentSettings, "load", return_value=settings), \
+                patch.object(check_model_access.AgentSettings, "client") as factory, redirect_stdout(output):
+            factory.return_value.__enter__.return_value.chat.completions.create.side_effect = error
+            self.assertEqual(check_model_access.main([]), 1)
+        self.assertIn("HTTP 404", output.getvalue())
+        self.assertNotIn("synthetic-private-value", output.getvalue())
+
+    def test_foundry_probe_does_not_change_configured_endpoint(self):
+        import check_model_access
+
+        settings = self.settings({"SANDBOX_MODEL_ENDPOINT": "https://fixture.services.ai.azure.com/"})
+        output = io.StringIO()
+        with patch.object(check_model_access.AgentSettings, "load", return_value=settings), \
+                patch.object(check_model_access.AgentSettings, "client", autospec=True) as factory, redirect_stdout(output):
+            self.assertEqual(check_model_access.main(["--foundry-v1"]), 0)
+        self.assertEqual(factory.call_args.args[0].endpoint, "https://fixture.services.ai.azure.com/openai/v1/")
+        self.assertEqual(settings.endpoint, "https://fixture.services.ai.azure.com/")
+
 
 class ModelRetryTests(unittest.TestCase):
     def error(self, status=429, headers=None):
@@ -146,6 +185,13 @@ class ModelRetryTests(unittest.TestCase):
             _request_completion(client, tools, None, model="fixture")
         self.assertEqual(client.chat.completions.create.call_count, 1)
         wait.assert_not_called()
+
+        client.reset_mock()
+        tools.deadline = float("inf")
+        tools.cancelled.set()
+        with self.assertRaisesRegex(RunnerError, "cancelled"):
+            _request_completion(client, tools, None, model="fixture")
+        client.chat.completions.create.assert_not_called()
 
     def test_long_retry_wait_reports_progress_and_keeps_context(self):
         from platform.setup_agent import RepositoryTools, _request_completion
@@ -381,7 +427,7 @@ class SourceRedactionTests(unittest.TestCase):
         single = {**arguments, "repositories": arguments["repositories"][0]}
         self.assertEqual(len(_checkpoint(single, single_tools)["repositories"]), 1)
         self.assertEqual(len(_checkpoint({**single, "repositories": json.dumps(single["repositories"])}, single_tools)["repositories"]), 1)
-        with self.assertRaisesRegex(RunnerError, "expected 'array', received str"):
+        with self.assertRaisesRegex(RunnerError, "expected 'array', received str.*actual array structure"):
             _checkpoint({**arguments, "repositories": "not JSON"}, tools)
         with self.assertRaisesRegex(RunnerError, "unresolved"):
             _checkpoint({**arguments, "unresolved": None}, tools)
@@ -1576,6 +1622,45 @@ class ProjectResolutionTests(unittest.TestCase):
                     analyze(self.repositories, settings=settings)
                 self.assertEqual(client.chat.completions.create.call_count, 1)
                 source_tools.assert_not_called()
+
+    def test_planning_has_no_overall_time_limit(self):
+        from platform.setup_agent import AgentSettings, analyze
+
+        analysis = validate_analysis(copy.deepcopy(self.findings), self.repositories)
+        repository = next(iter(self.repositories))
+        expected = {"profile": {}}
+        for planning in (None, analysis):
+            with self.subTest(planning=planning is not None), patch.object(AgentSettings, "client") as factory, \
+                    patch("platform.agent.loop.time.monotonic", return_value=100) as clock, \
+                    patch("platform.project_plan.validate_plan", return_value=expected) as validator:
+                client = factory.return_value.__enter__.return_value
+                settings = AgentSettings("openai_compatible", "https://model.invalid/v1", "fixture", "fixture-key", "",
+                                         max_calls=2, timeout=1800)
+
+                def create(**kwargs):
+                    self.assertEqual(kwargs["timeout"], 300)
+                    if client.chat.completions.create.call_count == 1:
+                        clock.return_value += settings.timeout + 1
+                        name, arguments = "read_file", {"repository_id": repository, "path": "app.py"}
+                    else:
+                        self.assertNotIn("error", json.loads(kwargs["messages"][-1]["content"]))
+                        name, arguments = "finish_plan", {}
+                    message = ChatCompletionMessage(role="assistant", tool_calls=[{
+                        "id": f"fixture-{client.chat.completions.create.call_count}", "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(arguments)}}])
+                    return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls")],
+                                           usage=None)
+
+                client.chat.completions.create.side_effect = create
+                if planning is None:
+                    with self.assertRaisesRegex(RunnerError, "time budget"):
+                        analyze(self.repositories, settings=settings)
+                    self.assertEqual(client.chat.completions.create.call_count, 1)
+                    validator.assert_not_called()
+                else:
+                    self.assertEqual(analyze(self.repositories, settings=settings, planning=planning), expected)
+                    self.assertEqual(client.chat.completions.create.call_count, 2)
+                    validator.assert_called_once()
 
     def test_invalid_final_results_stop_early_in_both_passes(self):
         from platform.setup_agent import AgentSettings, analyze

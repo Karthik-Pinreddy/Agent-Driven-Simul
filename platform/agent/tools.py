@@ -670,9 +670,12 @@ def _checkpoint(arguments: dict, tools: RepositoryTools) -> dict:
         detail = failure.message if len(failure.message) <= 200 else f"{failure.validator} constraint failed (expected {failure.validator_value!r})"
         if failure.validator == "type":
             detail = f"type constraint failed (expected {failure.validator_value!r}, received {type(failure.instance).__name__})"
+        example = (' Use the actual array structure, not a quoted string: '
+                   '{"repositories":[{"repository_id":"<id>","notes":"<notes>",'
+                   '"evidence":[{"path":"<read path>","line":1}]}],"unresolved":"<questions>"}.')
         raise RunnerError("Checkpoint requires repositories with repository_id, notes and evidence, plus unresolved questions. "
                           f"Problem at {location}: {detail}. Notes and unresolved are each limited to 12000 characters and evidence to 64 citations per repository; "
-                          "record every setting name with its path and line so nothing needs re-reading.")
+                          "record every setting name with its path and line so nothing needs re-reading." + example)
     identities = [item["repository_id"] for item in arguments["repositories"]]
     if len(set(identities)) != len(identities) or set(identities) != set(tools.repositories):
         raise RunnerError("Checkpoint must cover every project repository exactly once, including unread repositories.")

@@ -7,10 +7,11 @@ import re
 from pathlib import PurePosixPath
 
 from platform.errors import ReviewError, RunnerError
+from platform.profile import MAX_ENVIRONMENT_ENTRIES
 from platform.redact import SECRET_NAMES
 from platform.setting_facts import inspect_source
 
-_INPUT_LIMIT = 64
+_INPUT_LIMIT = MAX_ENVIRONMENT_ENTRIES
 
 _SCRIPT_EXTENSIONS = (".py", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".cs", ".java", ".go", ".rs", ".rb", ".php", ".sh", ".ps1")
 _FILE_REFERENCE = re.compile(r"(?<![\w/])(?:[\w.-]+/)*[\w.-]+\.(?:py|js|ts|tsx|jsx|mjs|cjs|cs|java|go|rs|rb|php|json|ya?ml|toml|ini|cfg|txt|sh)\b")
@@ -482,6 +483,8 @@ def _skipped_source(path: str) -> bool:
     stem = pure.stem.casefold()
     return (
         name == "conftest.py"
+        or (pure.suffix.casefold() in {".sh", ".bash", ".ps1"}
+            and re.fullmatch(r"(?:run|execute|invoke|start)(?:[_-][a-z0-9]+)*[_-]tests?(?:[_-][a-z0-9]+)*", stem) is not None)
         or stem.startswith("test_")
         or stem.endswith("_test")
         or stem.endswith(".test")

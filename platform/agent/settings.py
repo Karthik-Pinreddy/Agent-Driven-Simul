@@ -61,8 +61,8 @@ class AgentSettings:
         version_one = parsed.path.rstrip("/").endswith("/v1")
         path = parsed.path.rstrip("/")
         explicit = (configuration.get("SANDBOX_MODEL_PROVIDER") or "").strip().lower()
-        if explicit and explicit not in {"anthropic", "azure_openai", "openai_compatible"}:
-            raise RunnerError("SANDBOX_MODEL_PROVIDER must be anthropic, azure_openai, or openai_compatible.")
+        if explicit and explicit not in {"anthropic", "azure_openai", "openai_compatible", "openai_responses"}:
+            raise RunnerError("SANDBOX_MODEL_PROVIDER must be anthropic, azure_openai, openai_compatible, or openai_responses.")
         anthropic = explicit == "anthropic" or (not explicit and ("/anthropic" in path or parsed.hostname == "api.anthropic.com"))
         if anthropic:
             # Accept the resource root, .../anthropic, or a pasted .../anthropic/v1/messages URL; the client adds /v1/messages.
@@ -110,6 +110,9 @@ class AgentSettings:
         if self.provider == "anthropic":
             from platform.agent.anthropic_client import AnthropicChatClient
             return AnthropicChatClient(self.endpoint, self.key, timeout=300.0)
+        if self.provider == "openai_responses":
+            from platform.agent.responses_client import ResponsesChatClient
+            return ResponsesChatClient(self.endpoint, self.key, timeout=300.0)
         if self.provider == "azure_openai":
             return AzureOpenAI(azure_endpoint=self.endpoint, api_version=self.api_version, **options)
         return OpenAI(base_url=self.endpoint, **options)

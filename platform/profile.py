@@ -66,9 +66,12 @@ def _argv(value: object) -> tuple[str, ...]:
     return result
 
 
+MAX_ENVIRONMENT_ENTRIES = 256
+
+
 def _environment(value: object) -> dict[str, str]:
-    if not isinstance(value, dict) or len(value) > 64:
-        raise ProfileError("environment must be an object with at most 64 entries.")
+    if not isinstance(value, dict) or len(value) > MAX_ENVIRONMENT_ENTRIES:
+        raise ProfileError(f"environment must be an object with at most {MAX_ENVIRONMENT_ENTRIES} entries.")
     for key, item in value.items():
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", key) or not isinstance(item, str) or "\0" in item:
             raise ProfileError("Invalid environment variable.")

@@ -351,9 +351,17 @@ class ProjectStore:
         project = self.get(project_id, owner)
         if project["revision"] != revision:
             raise RunnerError("This project changed in another request. Reload it before continuing.")
+        previous_state = project.get("state")
+        next_state = changes.get("state", previous_state)
+        updated_at = time.time()
         project.update(changes)
+        if next_state in {"analyzing", "planning", "provisioning"}:
+            if next_state != previous_state:
+                project["operation_started_at"] = updated_at
+        else:
+            project.pop("operation_started_at", None)
         project["revision"] += 1
-        project["updated_at"] = time.time()
+        project["updated_at"] = updated_at
         encoded = json.dumps(project, allow_nan=False)
         if len(encoded.encode()) > 2 * 1024 * 1024:
             raise RunnerError("Project findings exceed the 2 MiB metadata limit.")

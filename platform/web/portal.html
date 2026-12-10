@@ -37,7 +37,11 @@
       <button id="analyze-project" type="submit">Analyze sources</button>
       <button id="new-environment" type="button">New environment</button>
     </div>
-    <p id="analysis-progress" role="status" aria-live="polite"></p>
+    <div id="analysis-progress" class="operation-progress" hidden>
+      <progress id="analysis-progress-bar" max="100" aria-label="Estimated analysis progress"></progress>
+      <p id="analysis-progress-meta"></p>
+      <p id="analysis-progress-detail"></p>
+    </div>
   </form>
   <div class="columns">
     <section>
@@ -54,6 +58,11 @@
   <section>
     <h2>Environment setup</h2>
     <button id="generate-plan" disabled>Generate setup plan</button>
+    <div id="setup-progress" class="operation-progress" hidden>
+      <progress id="setup-progress-bar" max="100" aria-label="Estimated setup progress"></progress>
+      <p id="setup-progress-meta"></p>
+      <p id="setup-progress-detail"></p>
+    </div>
     <button id="revise-plan" type="button" hidden>Ask the agent to revise the plan from the failure log</button>
     <div id="plan-summary"></div>
     <label class="inline"><input id="approve-plan" type="checkbox" disabled> I approve the generated setup and its limitations.</label>

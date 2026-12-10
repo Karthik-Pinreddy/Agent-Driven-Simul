@@ -12,7 +12,7 @@ from urllib.parse import urlsplit, urlunsplit
 from jsonschema import Draft202012Validator
 
 from platform.errors import RunnerError
-from platform.profile import ProjectProfile, relative_path
+from platform.profile import MAX_ENVIRONMENT_ENTRIES, ProjectProfile, relative_path
 from platform.project_inputs import EVIDENCE_SCHEMA, SECRET_NAMES, SecretBox, _evidence_text, command_port, explicit_runtime_version, external_required, file_opens_port, input_value_error, launch_file, launch_owners, listening_start_correction, page_and_child, runs_file_with_language, shared_setting_value, strict_json, team_requirements, validate_repository_coverage
 from platform.setup_policy import validate_setup_policy
 
@@ -75,7 +75,7 @@ IMAGE_BUILD_SCHEMA = {
 COMPONENT_PROPERTIES = {
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
     "image": {"type": "string", "description": "Existing public image with explicit non-latest tag."},
-    "environment": {"type": "object", "maxProperties": 64, "additionalProperties": {"type": "string"},
+    "environment": {"type": "object", "maxProperties": MAX_ENVIRONMENT_ENTRIES, "additionalProperties": {"type": "string"},
                     "propertyNames": {"not": {"enum": ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]}},
                     "description": "Non-secret settings only; credentials use runtime bindings. NEVER declare HTTP_PROXY, HTTPS_PROXY, ALL_PROXY or NO_PROXY (any case); the runner injects these automatically."},
     "user": {"type": "string", "pattern": "^[1-9][0-9]{0,8}:[0-9]{1,9}$"},

@@ -17,7 +17,7 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 from platform.errors import ReviewError, RunnerError
-from platform.profile import relative_path
+from platform.profile import MAX_ENVIRONMENT_ENTRIES, relative_path
 from platform.redact import SECRET_NAMES, sensitive_value
 from platform.setting_facts import inspect_source
 
@@ -105,7 +105,7 @@ ANALYSIS_SCHEMA = {
                                                     "items": {"type": "string", "minLength": 1, "maxLength": 500}},
                                    "evidence": {"type": "array", "minItems": 1, "maxItems": 8, "items": EVIDENCE_SCHEMA}},
                 }},
-                "input_requirements": {"type": "object", "maxProperties": 64,
+                "input_requirements": {"type": "object", "maxProperties": MAX_ENVIRONMENT_ENTRIES,
                                        "propertyNames": {"pattern": "^[^\\x00-\\x1f\\x7f]{1,180}$"},
                                        "additionalProperties": REQUIREMENT_SCHEMA},
                 "evidence": {"type": "array", "minItems": 1, "maxItems": 16, "items": EVIDENCE_SCHEMA},
@@ -998,7 +998,7 @@ def require_external_service_inputs(analysis: dict, repositories: dict[str, dict
                         continue
                     if isinstance(current, dict) and current.get("provided_by") == "platform":
                         continue
-                    if len(requirements) >= 64 and name not in requirements:
+                    if len(requirements) >= MAX_ENVIRONMENT_ENTRIES and name not in requirements:
                         continue
                     dependency = current.get("dependency") if isinstance(current, dict) and current.get("dependency") else _external_dependency(component)
                     requirements[name] = {

@@ -26,6 +26,7 @@ _PROPERTY_ACCESS = re.compile(
 )
 _DECLARATION = re.compile(r"^\s*(?:export\s+)?(?P<name>" + _NAME + r")\s*=")
 _SHELL = re.compile(r"\$(?:env:|\{)?(?P<name>" + _NAME + r")(?:\}|\b)")
+_POWERSHELL_ENV = re.compile(r"\$(?:env:(?P<name>" + _NAME + r")\b|\{env:(?P<braced>" + _NAME + r")\})", re.IGNORECASE)
 _DOCKER_INSTRUCTION = re.compile(
     r"^\s*(?P<kind>ENV|ARG)\s+(?P<name>" + _NAME + r")(?:(?:=|[ \t]+)(?P<value>\S+))?",
     re.IGNORECASE,
@@ -641,8 +642,9 @@ def _runtime_calls(lines: list[str], *, path: str = "") -> dict[str, SettingFact
             if declared:
                 _add(found, declared.group("name"), [number], True)
             if script:
-                for match in _SHELL.finditer(line):
-                    _add(found, match.group("name"), [number], False)
+                expression = _POWERSHELL_ENV if path.casefold().endswith(".ps1") else _SHELL
+                for match in expression.finditer(line):
+                    _add(found, _matched_name(match), [number], False)
     return found
 
 

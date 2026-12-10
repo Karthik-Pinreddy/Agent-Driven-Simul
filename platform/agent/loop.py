@@ -126,7 +126,7 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
         raise RunnerError("No unresolved components need source reassessment.")
     documentation_hosts = getattr(settings, "documentation_hosts", DEFAULT_DOCUMENTATION_HOSTS)
     tools = RepositoryTools(repositories, cancelled, documentation_hosts)
-    tools.deadline = time.monotonic() + settings.timeout
+    tools.deadline = float("inf") if planning is not None else time.monotonic() + settings.timeout
     if planning is not None:
         if any(runtime_requirements(component) for component in planning["components"]):
             raise RunnerError("Runtime versions must be resolved in JSON 2 setup.runtime_versions before opening the planning model. "
@@ -235,9 +235,12 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
                 progress(request_progress)
             retry_progress = (lambda message: progress(request_progress + " " + message)) if progress else None
             checkpoint_required = source_bytes >= max(getattr(settings, "checkpoint_bytes", None) or 0, _CHECKPOINT_SOURCE_BYTES)
+            finalization_required = planning is None and settings.max_calls >= 12 and settings.max_calls - iteration <= 4
             # Once a batch of raw source is in context the model must either compact it into a
             # checkpoint or submit findings; further reads are refused until it does.
-            offered = ([tool for tool in definitions if tool["function"]["name"] in {"save_setup_progress", final_name}]
+            offered = ([tool for tool in definitions if tool["function"]["name"] == final_name]
+                       if finalization_required else
+                       [tool for tool in definitions if tool["function"]["name"] in {"save_setup_progress", final_name}]
                        if checkpoint_required else definitions)
             response = _request_completion(client, tools, retry_progress, status=request_progress, model=settings.model, messages=messages,
                 tools=offered, tool_choice="required", parallel_tool_calls=False, **request_options)
@@ -284,6 +287,8 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
                 arguments = None
                 try:
                     arguments = strict_json(call.function.arguments)
+                    if finalization_required and call.function.name != final_name:
+                        raise RunnerError(f"The remaining analysis steps are reserved for {final_name} and corrections. Submit findings now; report unresolved facts as blockers or limitations.")
                     if call.function.name == "save_setup_progress":
                         if len(calls) != 1:
                             raise RunnerError("Call save_setup_progress alone, without other tools in the response.")
