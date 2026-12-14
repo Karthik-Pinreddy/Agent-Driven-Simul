@@ -35,6 +35,7 @@ class AgentSettings:
     checkpoint_bytes: int | None = None
     max_invalid_finalizations: int | None = None
     documentation_hosts: tuple[str, ...] = DEFAULT_DOCUMENTATION_HOSTS
+    insecure_ssl: bool = False
 
     @classmethod
     def load(cls) -> "AgentSettings":
@@ -95,6 +96,17 @@ class AgentSettings:
                 raise RunnerError(f"{name} must be between {minimum} and {maximum}.")
             return value
 
+        def boolean(name: str, default: bool = False) -> bool:
+            raw = configuration.get(name)
+            if raw in (None, ""):
+                return default
+            value = str(raw).strip().lower()
+            if value in {"1", "true", "yes", "on"}:
+                return True
+            if value in {"0", "false", "no", "off"}:
+                return False
+            raise RunnerError(f"{name} must be true or false.")
+
         return cls(provider, endpoint, model, key, version,
                    max_calls=budget("SANDBOX_MODEL_MAX_CALLS", 96, 1, 2000),
                    timeout=budget("SANDBOX_MODEL_TIMEOUT", 1800, 60, 14400),
@@ -103,13 +115,14 @@ class AgentSettings:
                    context_limit_bytes=budget("SANDBOX_MODEL_CONTEXT_BYTES", 0, 0, 16000000) or None,
                    checkpoint_bytes=budget("SANDBOX_MODEL_CHECKPOINT_BYTES", 0, 0, 4000000) or None,
                    max_invalid_finalizations=budget("SANDBOX_MODEL_MAX_INVALID_RESULTS", 0, 0, 2000) or None,
-                   documentation_hosts=documentation_hosts)
+                   documentation_hosts=documentation_hosts,
+                   insecure_ssl=boolean("SANDBOX_MODEL_INSECURE_SSL", False))
 
     def client(self):
         options = {"api_key": self.key, "timeout": 300.0, "max_retries": 0}
         if self.provider == "anthropic":
             from platform.agent.anthropic_client import AnthropicChatClient
-            return AnthropicChatClient(self.endpoint, self.key, timeout=300.0)
+            return AnthropicChatClient(self.endpoint, self.key, timeout=300.0, verify=not self.insecure_ssl)
         if self.provider == "openai_responses":
             from platform.agent.responses_client import ResponsesChatClient
             return ResponsesChatClient(self.endpoint, self.key, timeout=300.0)

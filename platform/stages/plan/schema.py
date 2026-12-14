@@ -245,6 +245,22 @@ PLAN_SCHEMA = {
         "blockers": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 2000}},
     },
 }
+
+
+def _remove_collection_thresholds(schema: object) -> None:
+    if isinstance(schema, dict):
+        schema.pop("maxItems", None)
+        schema.pop("maxProperties", None)
+        for value in schema.values():
+            _remove_collection_thresholds(value)
+    elif isinstance(schema, list):
+        for value in schema:
+            _remove_collection_thresholds(value)
+
+
+_remove_collection_thresholds(PLAN_SCHEMA)
+
+
 PLANNING_INSTRUCTIONS = """Generate an environment setup plan from the analyzed repositories and input names.
 finish_plan uses a strict transport schema. Return the COMPLETE result, never a partial update.
 Maps on the model interface are arrays of {key,value} entries, preserving exact names and case:
@@ -299,7 +315,7 @@ Return the application plan with blockers [] and blocker_details []. A real plat
 Windows-only feature on this Linux runner, is still a blocker and then needs blocker_details.
 The application calls external services when a tester uses it. No authentication test is required to prepare
 its local environment.
-The runtime is local Linux Docker. There is NO catalogue of predefined application/service recipes.
+The runtime is local Linux Podman. There is NO catalogue of predefined application/service recipes.
 Use suitable versioned public images and non-root install/build/start commands. When the upload
 contains its own Dockerfile for a component, you may set build_image {dockerfile, context, target, args}
 on that application instead of image, and omit start when the Dockerfile CMD/ENTRYPOINT is the start

@@ -1,6 +1,6 @@
 # Project Sandbox
 
-This document explains what the running simulator does, how to start it, and how one uploaded project moves from source to a prepared Docker environment.
+This document explains what the running simulator does, how to start it, and how one uploaded project moves from source to a prepared Podman environment.
 
 [problem-statement.md](problem-statement.md) and [target-architecture.md](target-architecture.md) are working drafts. They were written while the simulator was being designed. They are not an approved specification. Where they differ from this guide, follow this guide and the current code.
 
@@ -10,7 +10,7 @@ The product is generic. It is not a special setup for one uploaded application. 
 
 ## 1. What this system is
 
-Project Sandbox prepares a temporary Linux Docker environment so a person can use, test, and root-cause an uploaded application offline.
+Project Sandbox prepares a temporary Linux Podman environment so a person can use, test, and root-cause an uploaded application offline.
 
 An operator starts a local portal. A signed-in user imports one or more ZIP files and/or read-only Git links. A setup agent reads that source and writes findings. Services the sandbox can emulate (databases, caches, queues, storage) run as local containers. External HTTP services the sandbox cannot emulate are **mocked by default** with WireMock stand-ins; the team can switch any of them to **record** (forward to the real service and capture the exchange) or **real** (supply the real endpoint and credentials). The team fills only the values the sandbox cannot supply. The agent then writes a setup plan. After a person approves that plan, the platform provisions it. The person opens the running application, uses the root-cause tools (live logs, commands, emulator queries, mock request journal, state snapshots), records observations, and stops the environment.
 
@@ -30,10 +30,10 @@ The system does not:
 
 | Role | Responsibility |
 | --- | --- |
-| Operator | Installs Python and Docker, configures the model connection, creates portal users, and starts the controller. |
+| Operator | Installs Python and Podman, configures the model connection, creates portal users, and starts the controller. |
 | Setup agent | Reads source, produces JSON 1, names the JSON 2 questions, and generates the setup plan. It does not receive saved secret values. |
 | Team | Supplies external service values and any runtime version the source does not establish. Names must match the code. |
-| Platform | Validates findings and plans, encrypts inputs, assigns emulators, provisions Docker, isolates networking, and retains logs. |
+| Platform | Validates findings and plans, encrypts inputs, assigns emulators, provisions Podman, isolates networking, and retains logs. |
 | Tester | Uses the prepared environment and records what was observed. |
 
 ## 3. End-to-end flow
@@ -59,19 +59,20 @@ flowchart TD
 ```
 
 The portal does not wait for a full execution plan before showing findings. JSON 1 and JSON 2 appear after analysis. Planning starts only after required values are present.
+The planner no longer enforces fixed item-count caps for generated bindings, local secrets, and related plan collections; plan size is now constrained by host resources and execution limits rather than schema count thresholds.
 
 ## 4. Prerequisites
 
-Run the controller on the host. Application containers run on a Linux Docker engine.
+Run the controller on the host. Application containers run on a Linux Podman engine; Docker is not required.
 
 - Python 3.11 or newer. On a Windows machine with several installations use the launcher, for example `py -3.13` or `py -3.11`. Bare `python` may select an older installation. The commands below use `py -3.13`; substitute your interpreter.
 - The pinned controller dependencies in [requirements.txt](requirements.txt).
-- A running Linux Docker Engine 28 or newer. `docker version` must show a Linux server, not only a Docker CLI.
+- Podman 5 or newer with a running Linux engine. `podman version` must show a Linux server, not only a client. Use a local engine or the default local Podman machine; remote connections are not supported.
 - Git, for repository intake.
 - A local state directory that is not synchronized. Do not put the SQLite database under OneDrive or a network share.
 - An approved model connection that supports tool calling and strict structured output. There is no model-free analysis fallback.
 
-On Windows, finish Docker Desktop's Linux backend setup before using this tool. This repository does not install WSL, enable Windows features, or restart the machine.
+On Windows, initialize a Podman machine if needed (`podman machine init`), then start it with `podman machine start`. Verify it with `podman machine list` and `podman info`. This repository does not install WSL, enable Windows features, or restart the machine. Podman Compose is not required. Configure Podman's short-name registry resolution for unqualified image names, or use fully qualified image references. The Linux service examples run Podman as the `sandbox` user; install and configure rootless Podman, subordinate UID/GID mappings, and user networking for that account. The services need user-namespace helpers and do not set `NoNewPrivileges`.
 
 Supported workloads are Linux-compatible HTTP applications, APIs, and background workers whose images and commands are compatible with the runner. Windows desktop applications, real hardware, native client protocols, and arbitrary cloud infrastructure are not reproduced.
 
@@ -302,9 +303,9 @@ Recordings from a `record` session are exported to the session report under `rec
 
 After approval, the runner:
 
-1. Checks Docker and creates an internal `manual` network plus an `egress` network.
+1. Checks Podman and creates an internal `manual` network plus an `egress` network.
 2. Starts the platform proxy. It allows public HTTP on port 80 and HTTPS CONNECT on port 443. It denies private, loopback, link-local, and metadata destinations, including `169.254.169.254`.
-3. Builds any application whose plan names the upload's own Dockerfile (`build_image`). The build runs with the classic builder on the proxied preparation network, with the application's memory and CPU limits, non-secret build args only, and a job-labelled image that is removed at stop.
+3. Builds any application whose plan names the upload's own Dockerfile (`build_image`). The Podman build runs on the proxied preparation network, with the application's memory and CPU limits, non-secret build args only, and a job-labelled image that is removed at stop.
 4. Starts each approved emulator and mock, waits for its readiness probe, creates the named resources the source uses, and loads any `service_seeds` fixtures from the upload (SQL dumps, Mongo JSON, redis command files, and so on) with the emulator's own client.
 5. Copies the imported source into the application container. Host source directories are not mounted.
 6. Runs the approved install commands. Install-time internet uses the same protected proxy. Runtime secrets are not injected during installation.
@@ -399,7 +400,7 @@ Shared-host examples are in [deployment](deployment): an nginx example, a portal
 | [platform/stages/services/match.py](platform/stages/services/match.py) | Client-library and manifest markers for Python, Node, .NET, Java, and Go. |
 | [platform/config_overlay.py](platform/config_overlay.py) | Renders required file settings into the container copy of a configuration file. |
 | [platform/service_resources.py](platform/service_resources.py) | Named resources and fixture loaders for emulated services. |
-| [platform/environment.py](platform/environment.py) | Docker execution: builds, probes, overlays, seeds, recordings export. |
+| [platform/environment.py](platform/environment.py) | Podman execution: builds, probes, overlays, seeds, recordings export. |
 | [platform/live.py](platform/live.py) | Root-cause tools on a running environment: logs, exec, inspectors, mock journal, snapshots. |
 | [platform/egress.py](platform/egress.py) | Platform proxy image and destination policy. |
 | [platform/sessions.py](platform/sessions.py) | Session state, stop, recovery, and reports. |
@@ -434,7 +435,7 @@ These are current limits of the running code.
 | JSON 2 asks for a name the team cannot match | Confirm the program reads that exact environment or secret-map name. A JSON field or a test-only name should not be there. |
 | JSON 2 does not ask for a service the team expected | Confirm the running code reads the name. A commented-out read, an indirect `os.getenv(variable)`, a service the register emulates, or an external service left in `mock` mode will not be a team question. Switch the service to `real` in `setup.external_services` to be asked. |
 | The application gets placeholder answers from a provider | That dependency is mocked. Open the mock request journal to see the calls; switch the service to `record` or `real` for live behaviour. |
-| A Dockerfile build fails | Read the `*-image-build.log` in the session report. The build runs with the classic builder behind the egress proxy; registries and package indexes must be public. |
+| A Dockerfile build fails | Read the `*-image-build.log` in the session report. The Podman build runs behind the egress proxy; registries and package indexes must be public. |
 | Environment is prepared but the application skips work | Read the application container log. A failed external call can leave the process running. |
 | Proxy returns 403 | The destination may be private, metadata, malformed, or otherwise denied. This is expected for instance metadata. |
 | Code change has no effect | Restart `platform serve`. A browser refresh keeps the old process. |
@@ -443,8 +444,9 @@ These are current limits of the running code.
 Useful read-only checks:
 
 ```powershell
-docker version
-docker ps -a --filter label=sandbox-runner=1
+podman version
+podman machine list
+podman ps -a --filter label=sandbox-runner=1
 py -3.13 -B -m platform session-status --id SESSION_ID
 ```
 
@@ -459,17 +461,17 @@ py -3.13 -B -m unittest discover -v
 node --test tests/portal_state.test.cjs
 ```
 
-Docker-backed platform checks:
+Podman-backed platform checks:
 
 ```powershell
-$env:RUN_DOCKER_TESTS = '1'
+$env:RUN_PODMAN_TESTS = '1'
 py -3.13 -B -m unittest discover -v
-Remove-Item Env:RUN_DOCKER_TESTS
+Remove-Item Env:RUN_PODMAN_TESTS
 ```
 
 ## 17. Start checklist
 
-- Confirm Docker reports a running Linux server, Engine 28 or newer.
+- Confirm Podman reports a running Linux server, version 5 or newer.
 - Install the pinned requirements with Python 3.13.
 - Build the platform proxy image.
 - Place the model connection in the ignored `.env` or the process environment. Confirm `.env` is not committed.

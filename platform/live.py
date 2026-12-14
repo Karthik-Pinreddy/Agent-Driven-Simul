@@ -50,13 +50,13 @@ SNAPSHOTS: dict[str, dict] = {
 }
 
 
-def _docker(args: list[str], *, timeout: int = 30, stdin: bytes | None = None) -> subprocess.CompletedProcess:
+def _podman(args: list[str], *, timeout: int = 30, stdin: bytes | None = None) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(["docker", *args], capture_output=True, timeout=timeout, input=stdin, check=False)
+        return subprocess.run(["podman", *args], capture_output=True, timeout=timeout, input=stdin, check=False)
     except FileNotFoundError:
-        raise RunnerError("Docker is not available on this host.") from None
+        raise RunnerError("Podman is not available on this host.") from None
     except subprocess.TimeoutExpired:
-        raise RunnerError("The Docker command did not finish in time.") from None
+        raise RunnerError("The Podman command did not finish in time.") from None
 
 
 def _text(data: bytes, limit: int = OUTPUT_LIMIT) -> str:
@@ -68,7 +68,7 @@ def session_containers(session_id: str) -> list[dict]:
     """Running containers of one session with their planned alias, excluding platform helpers."""
     if not re.fullmatch(r"[a-f0-9]{32}", session_id):
         raise RunnerError("Unknown session.")
-    completed = _docker(["ps", "--filter", f"label=sandbox-job={session_id}", "--filter", "label=sandbox-runner=1",
+    completed = _podman(["ps", "--filter", f"label=sandbox-job={session_id}", "--filter", "label=sandbox-runner=1",
                          "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}"])
     containers = []
     for line in completed.stdout.decode("utf-8", errors="replace").splitlines():
@@ -95,7 +95,7 @@ def container_logs(session_id: str, alias: str, *, since: str | None = None, tai
     args = ["logs", "--timestamps", "--tail", str(max(1, min(tail, 5000)))]
     if since and re.fullmatch(r"[0-9TZ:.\-+]{1,40}", since):
         args += ["--since", since]
-    completed = _docker([*args, container["name"]], timeout=20)
+    completed = _podman([*args, container["name"]], timeout=20)
     text = _text(completed.stdout + completed.stderr)
     last = ""
     for line in reversed(text.splitlines()):
@@ -119,7 +119,7 @@ def exec_command(session_id: str, alias: str, argv: list, *, user: str, workdir:
         args += ["--workdir", workdir]
     logging.info("Sandbox exec by %s in session %s container %s: %s", user, session_id, container["alias"], shlex.join(argv))
     started = time.monotonic()
-    completed = _docker([*args, container["name"], *argv], timeout=EXEC_TIMEOUT)
+    completed = _podman([*args, container["name"], *argv], timeout=EXEC_TIMEOUT)
     return {"container": container["alias"], "argv": argv, "exit_code": completed.returncode,
             "output": _text(completed.stdout + completed.stderr), "seconds": round(time.monotonic() - started, 2)}
 
@@ -154,7 +154,7 @@ def available_inspectors(session_id: str) -> list[dict]:
 
 
 def _proxy_container(session_id: str) -> str:
-    completed = _docker(["ps", "--filter", f"label=sandbox-job={session_id}", "--format", "{{.Names}}"])
+    completed = _podman(["ps", "--filter", f"label=sandbox-job={session_id}", "--format", "{{.Names}}"])
     for name in completed.stdout.decode("utf-8", errors="replace").split():
         match = _NAME.match(name)
         if match and match.group("alias") == "egress-proxy":
@@ -171,7 +171,7 @@ def _http_via_proxy_container(session_id: str, host: str, port: int, method: str
     script = (f"exec 3<>/dev/tcp/{host}/{port}; printf '{request}' >&3; "
               + ("cat >&3 <<'SANDBOX_BODY'\n" + body + "\nSANDBOX_BODY\n" if body else "")
               + "timeout 20 cat <&3 | head -c 1048576")
-    completed = _docker(["exec", proxy, "bash", "-c", script], timeout=30)
+    completed = _podman(["exec", proxy, "bash", "-c", script], timeout=30)
     raw = completed.stdout.decode("utf-8", errors="replace")
     head, _, payload = raw.partition("\r\n\r\n")
     match = re.match(r"HTTP/\d(?:\.\d)?\s+(\d{3})", head)
@@ -228,7 +228,7 @@ def snapshot_service(session_id: str, alias: str, destination: Path, *, user: st
     if preset is None:
         raise RunnerError(f"Snapshots are not available for {container['alias']}.")
     logging.info("Sandbox snapshot by %s in session %s of %s", user, session_id, container["alias"])
-    completed = _docker(["exec", container["name"], *preset["argv"]], timeout=600)
+    completed = _podman(["exec", container["name"], *preset["argv"]], timeout=600)
     if completed.returncode:
         raise RunnerError(f"The snapshot command failed: {_text(completed.stderr, 2000)}")
     target = destination / "snapshots" / container["alias"]

@@ -67,8 +67,8 @@ def cleanup_session_resources(session_id: str) -> None:
     for listing, removal in ((["ps", "-aq"], ["rm", "-f", "-v"]),
                              (["network", "ls", "-q"], ["network", "rm"]),
                              (["image", "ls", "-q"], ["image", "rm"])):
-        listed = subprocess.run(["docker", *listing, "--filter", f"label=sandbox-job={session_id}"],
+        listed = subprocess.run(["podman", *listing, "--filter", f"label=sandbox-job={session_id}"],
                                 capture_output=True, text=True, timeout=30, check=True)
         identities = sorted(set(listed.stdout.split()))
         if identities:
-            subprocess.run(["docker", *removal, *identities], capture_output=True, timeout=30, check=True)
+            subprocess.run(["podman", *removal, *identities], capture_output=True, timeout=30, check=True)

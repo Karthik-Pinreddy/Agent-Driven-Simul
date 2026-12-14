@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from platform.environment import DockerEnvironment, ExecResult, ExecutionFailure, RunningStack, protected_files, source_archive
+from platform.environment import PodmanEnvironment, ExecResult, ExecutionFailure, RunningStack, protected_files, source_archive
 from platform.profile import Command, ProjectProfile
 from platform.storage import write_request
 from tests.test_profiles import manual_profile
@@ -18,12 +18,12 @@ class EnvironmentTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.environment = DockerEnvironment(ProjectProfile.parse(manual_profile()), Path(temporary.name))
+        self.environment = PodmanEnvironment(ProjectProfile.parse(manual_profile()), Path(temporary.name))
         self.app = self.environment.profile.applications[0]
 
     def test_no_automatic_phase_or_patch_method_remains(self) -> None:
-        self.assertFalse(hasattr(DockerEnvironment, "phase"))
-        self.assertFalse(hasattr(DockerEnvironment, "apply"))
+        self.assertFalse(hasattr(PodmanEnvironment, "phase"))
+        self.assertFalse(hasattr(PodmanEnvironment, "apply"))
 
     def test_redaction_does_not_change_internal_docker_state(self) -> None:
         state = {"Running": True, "OOMKilled": False, "ExitCode": 0}
@@ -35,8 +35,9 @@ class EnvironmentTests(unittest.TestCase):
                     return SimpleNamespace(stdout=io.BytesIO(json.dumps(state).encode()), stdin=None,
                         returncode=0, poll=lambda: 0, wait=lambda: 0, kill=lambda: None)
 
-                with patch("platform.environment.subprocess.Popen", side_effect=process):
+                with patch("platform.environment.subprocess.Popen", side_effect=process) as launch:
                     states = self.environment.collect_diagnostics({"application"}, "ready")
+                self.assertEqual(launch.call_args.args[0][0], "podman")
                 self.assertEqual(states["application"], state)
                 self.environment.require_running({"application"}, states)
 
@@ -75,9 +76,13 @@ class EnvironmentTests(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(source_archive({"api/app.py": b"hello"}, "10001:10001"))) as archive:
             self.assertEqual(archive.getmember("source/api/app.py").uid, 10001)
             self.assertEqual(archive.getmember("source/api/app.py").mode, 0o644)
+        with tarfile.open(fileobj=io.BytesIO(source_archive({"app.py": b"hello"}, "10001:10001", "work/source"))) as archive:
+            self.assertEqual(archive.getmember("work").uid, 10001)
+            self.assertEqual(archive.getmember("work/source/app.py").uid, 10001)
         with patch.object(self.environment, "run", return_value=ExecResult(0, "")) as run:
             self.environment.application(self.app, "image", "network", publish=True)
             arguments = run.call_args.args[0]
+            self.assertEqual(arguments[arguments.index("--workdir") + 1], "/")
             self.assertNotIn("--publish", arguments)
             for value in ("--privileged", "--volume", "--publish-all"):
                 self.assertNotIn(value, arguments)
@@ -164,19 +169,19 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(application.call_args.args[2], "private-preparation")
         self.assertTrue(application.call_args.kwargs["preparation_proxy"])
 
-    def test_published_endpoint_accepts_the_application_port(self) -> None:
+    def test_published_endpoint_rejects_non_loopback_bindings(self) -> None:
         self.environment.published["application"] = ("application", {8080: 8080})
         payload = json.dumps({"8080/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}, {"HostIp": "::", "HostPort": "8080"}]})
         with patch.object(self.environment, "run", return_value=ExecResult(0, payload)):
-            endpoints = self.environment.endpoints("application", self.app)
-        self.assertEqual(endpoints[0]["url"], "http://127.0.0.1:8080")
+            with self.assertRaises(ExecutionFailure):
+                self.environment.endpoints("application", self.app)
 
     def test_application_is_not_published_from_the_private_network(self) -> None:
         with patch.object(self.environment, "start", return_value="application") as start:
             self.environment.application(self.app, "image", "private-network", publish=True)
         self.assertNotIn("ports", start.call_args.kwargs)
 
-    def test_dockerfile_build_runs_on_the_proxied_network_with_the_classic_builder(self) -> None:
+    def test_dockerfile_build_runs_on_the_proxied_network_with_podman(self) -> None:
         data = manual_profile()
         application = data["applications"][0]
         del application["image"]
@@ -197,7 +202,7 @@ class EnvironmentTests(unittest.TestCase):
         self.assertIn("HTTPS_PROXY=http://egress-proxy:3128", arguments)
         self.assertIn("APP_ENV=sandbox", arguments)
         self.assertIn("--memory", arguments)
-        self.assertEqual(kwargs["env"], {"DOCKER_BUILDKIT": "0"})
+        self.assertNotIn("env", kwargs)
         tag = arguments[arguments.index("--tag") + 1]
         self.assertTrue(tag.startswith("sandbox-runner-") and tag.endswith("-web-built:local"))
         self.assertIn(tag, self.environment.images)
@@ -241,9 +246,9 @@ class EnvironmentTests(unittest.TestCase):
         self.assertIn("/dev/tcp/application/8080", script)
         self.assertIn("GET /health HTTP/1.1", script)
         self.assertEqual(run.call_count, 2)
-        self.assertEqual(DockerEnvironment._http_status("HTTP/1.0 301 Moved\r\n"), 301)
-        self.assertIsNone(DockerEnvironment._http_status("garbage"))
-        self.assertIn("%%", DockerEnvironment._http_probe_script("h", 1, "/a%b"))
+        self.assertEqual(PodmanEnvironment._http_status("HTTP/1.0 301 Moved\r\n"), 301)
+        self.assertIsNone(PodmanEnvironment._http_status("garbage"))
+        self.assertIn("%%", PodmanEnvironment._http_probe_script("h", 1, "/a%b"))
 
     def test_configuration_overlays_are_written_into_the_container_copy_only(self) -> None:
         data = manual_profile()
@@ -350,17 +355,17 @@ class EnvironmentTests(unittest.TestCase):
                                    "ready:web", "start:worker", "ready:worker"])
 
     def test_loopback_bind_is_published_on_all_interfaces(self) -> None:
-        self.assertEqual(DockerEnvironment._publish_bind(("uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000")),
+        self.assertEqual(PodmanEnvironment._publish_bind(("uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000")),
                          ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"])
-        self.assertEqual(DockerEnvironment._publish_bind(("streamlit", "run", "app.py", "--server.address=localhost")),
+        self.assertEqual(PodmanEnvironment._publish_bind(("streamlit", "run", "app.py", "--server.address=localhost")),
                          ["streamlit", "run", "app.py", "--server.address=0.0.0.0"])
-        self.assertEqual(DockerEnvironment._publish_bind(("gunicorn", "-b", "127.0.0.1:8000", "app:app")),
+        self.assertEqual(PodmanEnvironment._publish_bind(("gunicorn", "-b", "127.0.0.1:8000", "app:app")),
                          ["gunicorn", "-b", "0.0.0.0:8000", "app:app"])
-        self.assertEqual(DockerEnvironment._publish_bind(("dotnet", "app.dll", "--urls", "http://127.0.0.1:8080")),
+        self.assertEqual(PodmanEnvironment._publish_bind(("dotnet", "app.dll", "--urls", "http://127.0.0.1:8080")),
                          ["dotnet", "app.dll", "--urls", "http://0.0.0.0:8080"])
-        self.assertEqual(DockerEnvironment._publish_bind(("python", "app.py", "--backend", "http://127.0.0.1:8000")),
+        self.assertEqual(PodmanEnvironment._publish_bind(("python", "app.py", "--backend", "http://127.0.0.1:8000")),
                          ["python", "app.py", "--backend", "http://127.0.0.1:8000"])
-        self.assertEqual(DockerEnvironment._publish_host("HOST"), "HOST")
+        self.assertEqual(PodmanEnvironment._publish_host("HOST"), "HOST")
 
     def test_emulated_service_uses_the_image_user(self) -> None:
         data = manual_profile()
@@ -386,16 +391,17 @@ class EnvironmentTests(unittest.TestCase):
                 pass
         self.assertIsNone(start.call_args.kwargs["user"])
 
-    def test_preflight_requires_local_linux_engine_28_or_newer(self) -> None:
-        for version, host, accepted in (
-            ("linux 28.5.1", "npipe:////./pipe/dockerDesktopLinuxEngine", True),
-            ("linux 28.0.0", "unix:///var/run/docker.sock", True),
-            ("linux 27.5.0", "unix:///var/run/docker.sock", False),
-            ("windows 28.5.1", "npipe:////./pipe/docker_engine", False),
-            ("linux 28.5.1", "ssh://remote-host", False),
+    def test_preflight_requires_local_linux_podman_machine(self) -> None:
+        for version, connection, accepted in (
+            ("linux 6.2.1", {"Default": True, "IsMachine": True, "URI": "ssh://root@127.0.0.1:123/run/podman.sock"}, True),
+            ("linux 4.9.0", {}, False),
+            ("windows 6.2.1", {}, False),
+            ("linux 6.2.1", {"Default": True, "IsMachine": True, "URI": "ssh://remote-host/run/podman.sock"}, False),
+            ("linux 6.2.1", {"Default": True, "IsMachine": False, "URI": "ssh://root@127.0.0.1/run/podman.sock"}, False),
         ):
-            with self.subTest(version=version, host=host), patch.dict("os.environ", {}, clear=True), patch.object(
-                self.environment, "run", side_effect=[ExecResult(0, version), ExecResult(0, host)]
+            with self.subTest(version=version, connection=connection), patch.dict("os.environ", {}, clear=True), \
+                 patch("platform.environment.os.name", "nt"), patch.object(
+                self.environment, "run", side_effect=[ExecResult(0, version), ExecResult(0, json.dumps([connection]))]
             ):
                 if accepted:
                     self.environment.require_local_linux()
@@ -403,8 +409,25 @@ class EnvironmentTests(unittest.TestCase):
                     with self.assertRaises(ExecutionFailure):
                         self.environment.require_local_linux()
 
+    def test_preflight_rejects_explicit_remote_override(self) -> None:
+        with patch.dict("os.environ", {"CONTAINER_HOST": "ssh://remote/run/podman.sock"}, clear=True), \
+             patch.object(self.environment, "run", return_value=ExecResult(0, "linux 6.2.1")), \
+             self.assertRaises(ExecutionFailure):
+            self.environment.require_local_linux()
+
+    def test_podman_image_identity_is_normalized_and_checked(self) -> None:
+        for identity in ("a" * 64, "sha256:" + "a" * 64):
+            self.environment.resolved_images.clear()
+            with self.subTest(identity=identity), patch.object(self.environment, "run", return_value=ExecResult(0, identity)):
+                self.assertEqual(self.environment.resolve_image("example:1"), "sha256:" + "a" * 64)
+        self.environment.resolved_images.clear()
+        with patch.object(self.environment, "run", return_value=ExecResult(0, "sha256:" + "z" * 64)), \
+             self.assertRaises(ExecutionFailure):
+            self.environment.resolve_image("example:1")
+
     def test_readiness_retries_and_protection_detects_mutation(self) -> None:
-        with patch.object(self.environment, "execute", side_effect=[ExecResult(1, "starting"), ExecResult(0, "ready")]) as run:
+        with patch.object(self.environment, "_log_mark", return_value="starting"), \
+             patch.object(self.environment, "execute", side_effect=[ExecResult(1, "starting"), ExecResult(0, "ready")]) as run:
             self.environment.wait_ready("app", self.app.readiness[0], "ready", app=self.app)
             self.assertEqual(run.call_count, 2)
         with patch.object(self.environment, "fingerprint", return_value="changed"), self.assertRaises(ExecutionFailure):

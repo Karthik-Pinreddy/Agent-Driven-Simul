@@ -264,11 +264,12 @@ class _Chat:
 class AnthropicChatClient:
     """Drop-in for the OpenAI client's chat.completions.create against an Anthropic Messages endpoint."""
 
-    def __init__(self, base_url: str, api_key: str, *, timeout: float = 300.0):
+    def __init__(self, base_url: str, api_key: str, *, timeout: float = 300.0, verify: bool = True):
         self.base_url = base_url.rstrip("/")
         self.forcing_supported = True
         self.http = httpx.Client(base_url=self.base_url, timeout=timeout,
-                                 headers={"x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json"})
+                                 headers={"x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json"},
+                                 verify=verify)
         self.chat = _Chat(self)
 
     def __enter__(self) -> "AnthropicChatClient":

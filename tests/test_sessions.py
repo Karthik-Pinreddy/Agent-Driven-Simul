@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 from platform.cli import main
 from platform.discovery import source_files
-from platform.environment import DockerEnvironment, ExecutionFailure, RunningStack
+from platform.environment import PodmanEnvironment, ExecutionFailure, RunningStack
 from platform.errors import RunnerError
 from platform.profile import ProjectProfile
 from platform.sessions import SessionStore, reap_sessions, start_session
@@ -30,7 +30,7 @@ class ManualSessionTests(unittest.TestCase):
         self.profile = ProjectProfile.parse(manual_profile())
         self.approval = approval_digest(self.profile, source_files(self.source))
         self.store = SessionStore(self.root / "state.sqlite3")
-        self.environment = MagicMock(spec=DockerEnvironment)
+        self.environment = MagicMock(spec=PodmanEnvironment)
         self.environment.__enter__.return_value = self.environment
         self.environment.prepare.return_value = {"web": ("image-id", "fingerprint")}
         self.stack = RunningStack("network", {"web": "application"}, {"application"})
@@ -56,7 +56,7 @@ class ManualSessionTests(unittest.TestCase):
             if event["state"] == "ready":
                 self.store.request_stop(event["session_id"])
 
-        with patch("platform.sessions.DockerEnvironment", return_value=self.environment):
+        with patch("platform.sessions.PodmanEnvironment", return_value=self.environment):
             return start_session(source=self.source, profile=self.profile, approval=self.approval,
                                  reports=self.root / "reports", store=self.store, user="alice",
                                  on_event=on_event or stop_ready, **options)
@@ -90,7 +90,7 @@ class ManualSessionTests(unittest.TestCase):
 
     def test_changed_source_is_rejected_before_starting_docker(self) -> None:
         (self.source / "app.py").write_text("changed")
-        with patch("platform.sessions.DockerEnvironment") as factory:
+        with patch("platform.sessions.PodmanEnvironment") as factory:
             result = start_session(source=self.source, profile=self.profile, approval=self.approval,
                                    reports=self.root / "reports", store=self.store)
         self.assertEqual(result["state"], "needs_review")
@@ -147,6 +147,7 @@ class ManualSessionTests(unittest.TestCase):
             self.assertEqual(recovered[0]["state"], "interrupted")
             self.assertEqual(docker.call_count, 3)
             for call in docker.call_args_list:
+                self.assertEqual(call.args[0][0], "podman")
                 self.assertIn(f"label=sandbox-job={result['session_id']}", call.args[0])
 
     def test_live_expired_session_is_stopped_not_force_removed(self) -> None:

@@ -100,7 +100,7 @@ _NOTE_WORDS = {
 def restates_external_service(text: str, analysis: dict, *, component_id: str | None = None, reference: str | None = None) -> bool:
     """True when a blocker only repeats an external dependency that already has runtime inputs.
 
-    A service outside the Docker simulator set is external. Its endpoint or key is supplied by the team.
+    A service outside the Podman simulator set is external. Its endpoint or key is supplied by the team.
     That is not an unsupported platform. A blocker that does not name such a dependency is left unchanged.
     """
     if not isinstance(text, str) or not text.strip():

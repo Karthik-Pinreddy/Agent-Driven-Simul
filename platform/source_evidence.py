@@ -597,9 +597,9 @@ def _external_dependency(component: dict) -> str:
             "capabilities": ["external service"],
             "evidence": evidence,
             "local_assessment": {
-                "candidate": "docker emulator",
+                "candidate": "podman emulator",
                 "outcome": "incompatible",
-                "reason": "No Docker emulator covers these capabilities.",
+                "reason": "No Podman emulator covers these capabilities.",
                 "unmet_capabilities": ["external service API"],
             },
         })

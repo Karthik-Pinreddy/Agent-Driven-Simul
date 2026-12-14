@@ -46,7 +46,7 @@ flowchart LR
         json1[JSON 1]
         json2[JSON 2]
         check[Check the plan against the facts]
-        build[Build the approved plan in Docker]
+        build[Build the approved plan in Podman]
     end
 
     facts --> a1
@@ -89,7 +89,7 @@ platform/
   source_evidence.py     finding checks against the uploaded files
   project_inputs.py      JSON 2 question rules and saved answers
   emulators.py           closed emulator register
-  environment.py         Docker execution
+  environment.py         Podman execution
   egress.py              proxy image and destination policy
   sessions.py            session state, stop, recovery, and reports
   auth.py, storage.py    login tokens and local state
@@ -129,7 +129,7 @@ platform/
     languages.py                        runtime versions present in the upload
     programs.py                         files that listen and files that exit
   runtime/
-    docker.py                           containers, cleanup, and resource limits
+    environment.py                      containers, cleanup, and resource limits
     network.py                          service-to-service network and published ports
     sessions.py                         approval, stop, and lifetime
   portal/

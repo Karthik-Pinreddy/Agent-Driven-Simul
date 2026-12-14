@@ -27,7 +27,7 @@ def manual_profile() -> dict:
 
 
 class ProfileTests(unittest.TestCase):
-    def test_environment_limit_matches_the_plan_schema(self) -> None:
+    def test_environment_entries_remain_schema_compatible_without_count_cap(self) -> None:
         from jsonschema import Draft202012Validator
         from platform.profile import MAX_ENVIRONMENT_ENTRIES
         from platform.stages.plan.schema import COMPONENT_PROPERTIES
@@ -39,9 +39,9 @@ class ProfileTests(unittest.TestCase):
         validator = Draft202012Validator(COMPONENT_PROPERTIES["environment"])
         self.assertTrue(validator.is_valid(environment))
         environment["EXTRA"] = "value"
-        self.assertFalse(validator.is_valid(environment))
-        with self.assertRaises(ProfileError):
-            ProjectProfile.parse(profile)
+        self.assertTrue(validator.is_valid(environment))
+        profile["applications"][0]["environment"] = environment
+        self.assertEqual(len(ProjectProfile.parse(profile).applications[0].environment), MAX_ENVIRONMENT_ENTRIES + 1)
 
     def test_http_readiness_probe_is_a_platform_get_not_a_command(self) -> None:
         profile = manual_profile()

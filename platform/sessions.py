@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from platform.environment import DockerEnvironment, ExecutionFailure
+from platform.environment import PodmanEnvironment, ExecutionFailure
 from platform.errors import RunnerError
 from platform.storage import approved_source, cleanup_session_resources, connect_database, identifier, write_request
 from platform.profile import ProjectProfile
@@ -145,11 +145,11 @@ class SessionStore:
             connection.execute("UPDATE sessions SET state='recovering',stop_requested=1,updated=? WHERE id=?",
                                (time.time(), identifier))
             result = json.loads(row["result"])
-        result.update(state="interrupted", detail="Owned Docker resources removed. The session was not restarted.")
+        result.update(state="interrupted", detail="Owned Podman resources removed. The session was not restarted.")
         try:
             cleanup_session_resources(identifier)
         except (OSError, subprocess.SubprocessError):
-            result.update(state="cleanup_failure", detail="Recovery could not remove all owned resources. Check Docker and retry recover-session.")
+            result.update(state="cleanup_failure", detail="Recovery could not remove all owned resources. Check Podman and retry recover-session.")
         result["finished_at"] = time.time()
         with connect_database(self.path) as connection:
             connection.execute("UPDATE sessions SET state=?,updated=?,result=? WHERE id=? AND state='recovering'",
@@ -168,7 +168,7 @@ def start_session(*, source: Path, profile: ProjectProfile, approval: str, repor
     directory = reports.resolve() / identifier
     directory.mkdir(parents=True, exist_ok=False)
     result = {"session_id": identifier, "name": profile.name, "state": "preparing", "mode": "manual",
-              "scope": "docker-local-loopback", "record": str(directory), "profile_digest": profile.digest,
+              "scope": "podman-local-loopback", "record": str(directory), "profile_digest": profile.digest,
               "created_at": time.time(), "ttl_seconds": ttl_seconds, "expires_at": None,
               "user": user, "source_id": source_id, "memory_mb": profile.total_memory_mb, "cpus": profile.total_cpus,
               "limitations": list(profile.limitations),
@@ -222,7 +222,7 @@ def start_session(*, source: Path, profile: ProjectProfile, approval: str, repor
         write_request(directory, profile, {"mode": "manual", "approval": approval,
                                           "source_digest": result["source_digest"],
                                           "ttl_seconds": ttl_seconds, "provenance": provenance or {"kind": "local"}})
-        environment = DockerEnvironment(profile, directory, cancel)
+        environment = PodmanEnvironment(profile, directory, cancel)
         with environment:
             environment.require_local_linux()
             prepared = environment.prepare(files, protected)
@@ -270,7 +270,7 @@ def start_session(*, source: Path, profile: ProjectProfile, approval: str, repor
                 result["recordings"] = sorted(path.relative_to(directory).as_posix() for path in recordings.rglob("*.json"))
             if environment.containers or environment.networks or environment.images:
                 result["session_state"] = result["state"]
-                result.update(state="cleanup_failure", detail="Owned Docker resources remain. Inspect cleanup.json and use recover-session.")
+                result.update(state="cleanup_failure", detail="Owned Podman resources remain. Inspect cleanup.json and use recover-session.")
         result["finished_at"] = time.time()
         (directory / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         store.save(owner, result)

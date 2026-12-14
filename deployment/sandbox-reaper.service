@@ -1,14 +1,13 @@
 [Unit]
 Description=Recover expired or interrupted manual sandboxes
-After=docker.service
-Requires=docker.service
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
 User=sandbox
 Group=sandbox
-SupplementaryGroups=docker
+PAMName=login
 WorkingDirectory=/opt/manual-sandbox
 ExecStart=/usr/bin/python3 -B -m platform reap-sessions --state-root /var/lib/manual-sandbox
 UMask=0077
-NoNewPrivileges=true

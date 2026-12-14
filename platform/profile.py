@@ -55,8 +55,8 @@ def _image(value: object) -> str:
 
 
 def _argv(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list) or not value or len(value) > 128:
-        raise ProfileError("argv must be a nonempty array of at most 128 arguments.")
+    if not isinstance(value, list) or not value:
+        raise ProfileError("argv must be a nonempty array of arguments.")
     if any(not isinstance(part, str) or "\0" in part or len(part) > 65536 for part in value):
         raise ProfileError("Arguments must be strings without NUL bytes and at most 64 KiB each.")
     result = tuple(value)
@@ -70,8 +70,8 @@ MAX_ENVIRONMENT_ENTRIES = 256
 
 
 def _environment(value: object) -> dict[str, str]:
-    if not isinstance(value, dict) or len(value) > MAX_ENVIRONMENT_ENTRIES:
-        raise ProfileError(f"environment must be an object with at most {MAX_ENVIRONMENT_ENTRIES} entries.")
+    if not isinstance(value, dict):
+        raise ProfileError("environment must be an object.")
     for key, item in value.items():
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", key) or not isinstance(item, str) or "\0" in item:
             raise ProfileError("Invalid environment variable.")
@@ -98,8 +98,8 @@ class RuntimeNetwork:
         if mode not in ("offline", "internet", "allowlist"):
             raise ProfileError("runtime_network.mode must be offline, internet, or legacy allowlist.")
         hosts = data.get("allowed_hosts", [])
-        if not isinstance(hosts, list) or len(hosts) > 32:
-            raise ProfileError("runtime_network.allowed_hosts must contain at most 32 exact public hostnames.")
+        if not isinstance(hosts, list):
+            raise ProfileError("runtime_network.allowed_hosts must be a list of exact public hostnames.")
         normalized = []
         for host in hosts:
             if not isinstance(host, str) or len(host) > 253 or not re.fullmatch(
@@ -162,8 +162,8 @@ class Command:
 
 
 def _commands(value: object) -> tuple[Command, ...]:
-    if not isinstance(value, list) or len(value) > 32:
-        raise ProfileError("Commands must be an array of at most 32 entries.")
+    if not isinstance(value, list):
+        raise ProfileError("Commands must be an array.")
     return tuple(Command.parse(item) for item in value)
 
 
@@ -204,8 +204,8 @@ def _name(value: object) -> str:
 
 
 def _dependencies(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list) or len(value) > 32:
-        raise ProfileError("depends_on must be a list of at most thirty-two component names.")
+    if not isinstance(value, list):
+        raise ProfileError("depends_on must be a list of component names.")
     return tuple(_name(item) for item in value)
 
 
@@ -254,8 +254,8 @@ class ImageBuild:
         if target is not None and (not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", target)):
             raise ProfileError("build_image.target must be a Dockerfile stage name.")
         args = data.get("args", {})
-        if not isinstance(args, dict) or len(args) > 32:
-            raise ProfileError("build_image.args must be an object with at most 32 non-secret build arguments.")
+        if not isinstance(args, dict):
+            raise ProfileError("build_image.args must be an object of non-secret build arguments.")
         for key, item in args.items():
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or not isinstance(item, str) or "\0" in item or "\n" in item:
                 raise ProfileError("Invalid build argument.")
@@ -323,8 +323,8 @@ class Application:
         if not readiness:
             raise ProfileError("Every application requires a readiness command.")
         ports_data = data.get("ports", [])
-        if not isinstance(ports_data, list) or len(ports_data) > 8:
-            raise ProfileError("ports must be a list of at most eight endpoints.")
+        if not isinstance(ports_data, list):
+            raise ProfileError("ports must be a list of endpoints.")
         ports = tuple(Port.parse(item) for item in ports_data)
         if len({item.name for item in ports}) != len(ports) or len({item.container_port for item in ports}) != len(ports):
             raise ProfileError("Endpoint names and container ports must be unique within an application.")
@@ -430,8 +430,8 @@ class ProjectProfile:
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", name):
             raise ProfileError("Invalid profile name.")
         apps_data = data.get("applications")
-        if not isinstance(apps_data, list) or not 1 <= len(apps_data) <= 32:
-            raise ProfileError("Declare one to thirty-two applications, including any workers.")
+        if not isinstance(apps_data, list) or not apps_data:
+            raise ProfileError("Declare one or more applications, including any workers.")
         applications = tuple(Application.parse(item) for item in apps_data)
         if not any(item.ports for item in applications) and any(
                 command.probe in {"tcp", "http"} for item in applications for command in item.readiness):
@@ -440,39 +440,39 @@ class ProjectProfile:
         if review.get("dependencies_confirmed") is not True or review.get("data_confirmed") is not True:
             raise ProfileError("A human must confirm all dependencies and safe test-data setup before approval.")
         limitations = review.get("limitations")
-        if not isinstance(limitations, list) or len(limitations) > 32:
+        if not isinstance(limitations, list):
             raise ProfileError("review.limitations must list known differences from the actual environment, or be empty.")
         limitations = tuple(_text(item, "limitation") for item in limitations)
         items = data.get("protected")
-        if not isinstance(items, list) or not items or len(items) > 128:
+        if not isinstance(items, list) or not items:
             raise ProfileError("protected must explicitly list project-relative paths or glob patterns.")
         protected = tuple(relative_path(item, "protected") for item in items)
         if any(item == "." for item in protected):
             raise ProfileError("protected must name explicit paths or patterns, not the project root.")
         limits = _object(data.get("limits", {}), {"timeout", "log_limit_mb"}, "limits")
         services_data = data.get("services", [])
-        if not isinstance(services_data, list) or len(services_data) > 32:
-            raise ProfileError("services must be an array of at most thirty-two services.")
+        if not isinstance(services_data, list):
+            raise ProfileError("services must be an array.")
         services = tuple(Service.parse(service) for service in services_data)
         components = (*services, *applications)
         if len({item.name for item in components}) != len(components):
             raise ProfileError("All application and service names must be unique.")
         resources = data.get("service_resources", [])
-        if not isinstance(resources, list) or len(resources) > 64 or any(
+        if not isinstance(resources, list) or any(
                 not isinstance(item, dict) or not {"service", "name", "label"} <= set(item) for item in resources):
             raise ProfileError("service_resources must list the named resources to create inside emulated services.")
         runtime_network = RuntimeNetwork.parse(data.get("runtime_network", {}))
         overlays_data = data.get("config_overlays", [])
-        if not isinstance(overlays_data, list) or len(overlays_data) > 128:
-            raise ProfileError("config_overlays must be an array of at most 128 entries.")
+        if not isinstance(overlays_data, list):
+            raise ProfileError("config_overlays must be an array.")
         overlays = tuple(ConfigOverlay.parse(item) for item in overlays_data)
         application_names = {item.name for item in applications}
         for overlay in overlays:
             if overlay.target not in application_names:
                 raise ProfileError("A configuration overlay must target a planned application.")
         mappings_data = data.get("mock_mappings", [])
-        if not isinstance(mappings_data, list) or len(mappings_data) > 64:
-            raise ProfileError("mock_mappings must be an array of at most 64 entries.")
+        if not isinstance(mappings_data, list):
+            raise ProfileError("mock_mappings must be an array.")
         mock_files: dict[str, dict[str, bytes]] = {}
         service_names = {item.name: item for item in services}
         for entry in mappings_data:
@@ -481,8 +481,8 @@ class ProjectProfile:
             if service is None or service.fidelity != "mocked":
                 raise ProfileError("Mock mappings must target a planned mocked service.")
             files = entry.get("files")
-            if not isinstance(files, dict) or not files or len(files) > 16:
-                raise ProfileError("Mock mappings need 1-16 files.")
+            if not isinstance(files, dict) or not files:
+                raise ProfileError("Mock mappings need one or more files.")
             rendered = {}
             for name, content in files.items():
                 if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\.json", str(name)) or not isinstance(content, str) or len(content) > 512_000:
@@ -494,8 +494,8 @@ class ProjectProfile:
                 rendered[name] = content.encode("utf-8")
             mock_files[service.name] = rendered
         seeds_data = data.get("service_seeds", [])
-        if not isinstance(seeds_data, list) or len(seeds_data) > 32:
-            raise ProfileError("service_seeds must be an array of at most 32 entries.")
+        if not isinstance(seeds_data, list):
+            raise ProfileError("service_seeds must be an array.")
         seeds = []
         for entry in seeds_data:
             entry = _object(entry, {"service", "path", "target", "database", "collection"}, "service seed")
@@ -523,8 +523,6 @@ class ProjectProfile:
 
 def load_profile(path: Path) -> ProjectProfile:
     try:
-        if path.stat().st_size > 256_000:
-            raise ProfileError("Profile exceeds 256 KB.")
         return ProjectProfile.parse(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError) as exc:
         raise ProfileError(f"Could not read profile: {exc}") from exc

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from platform.controller import Controller
-from platform.environment import DockerEnvironment, ExecResult
+from platform.environment import PodmanEnvironment, ExecResult
 from platform.errors import RunnerError
 from platform.mock_policy import apply_mock_plan, apply_mock_policy, external_service_answers, mockable_dependencies, validate_external_services
 from platform.profile import ProjectProfile
@@ -284,7 +284,7 @@ class MockPolicyTests(unittest.TestCase):
         profile = ProjectProfile.parse(data)
         self.assertEqual(set(profile.mock_files), {"mock-api"})
         with tempfile.TemporaryDirectory() as directory:
-            environment = DockerEnvironment(profile, Path(directory))
+            environment = PodmanEnvironment(profile, Path(directory))
             with patch.object(environment, "run", return_value=ExecResult(0, "")) as run:
                 environment.start("wiremock/wiremock:3.9.1", "net", "mock-api", user="10001:10001", memory_mb=256, cpus=0.5,
                                   environment={}, command=("--disable-banner",), files=profile.mock_files["mock-api"],

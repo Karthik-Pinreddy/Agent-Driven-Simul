@@ -17,6 +17,13 @@ NON_PUBLIC_NETWORKS = (
     "::/96", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001::/23",
     "2001:db8::/32", "2002::/16", "3fff::/20", "5f00::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
 )
+PACKAGE_DOWNLOAD_HOSTS = (
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+)
 
 
 def proxy_image() -> str:
@@ -27,11 +34,11 @@ def proxy_image() -> str:
 def build_proxy_image() -> dict:
     image = proxy_image()
     try:
-        subprocess.run(["docker", "build", "--tag", image, "--file", str(ROOT / "containers" / "egress.Dockerfile"),
+        subprocess.run(["podman", "build", "--tag", image, "--file", str(ROOT / "containers" / "egress.Dockerfile"),
                         str(ROOT / "containers")], check=True, timeout=900,
                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     except (OSError, subprocess.SubprocessError):
-        raise RunnerError("Could not build the platform egress image. Inspect the Docker build output.") from None
+        raise RunnerError("Could not build the platform egress image. Inspect the Podman build output.") from None
     return {"status": "built", "image": image}
 
 
@@ -67,8 +74,9 @@ def proxy_configuration(policy: RuntimeNetwork, lookups: dict[str, str]) -> tupl
         "http_access deny !runtime_methods", "http_access deny runtime_connect !runtime_https",
         "http_access deny !runtime_connect !runtime_http",
         "acl runtime_local_names dstdomain -n .localhost .local .internal .lan .home .arpa .invalid .test",
+        "acl runtime_package_hosts dstdomain -n " + " ".join(PACKAGE_DOWNLOAD_HOSTS),
         "acl runtime_non_public dst " + " ".join(NON_PUBLIC_NETWORKS),
-        "http_access deny runtime_local_names", "http_access deny runtime_non_public",
+        "http_access deny runtime_local_names", "http_access allow runtime_package_hosts", "http_access deny runtime_non_public",
     ]
     if policy.mode == "allowlist":
         configuration += ["hosts_file /tmp/runtime-egress.hosts", "dns_nameservers 127.0.0.1",

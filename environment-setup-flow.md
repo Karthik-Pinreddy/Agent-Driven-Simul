@@ -56,7 +56,7 @@ Keys keep the spelling and case from the code, scoped by repository and componen
 
 Initial analysis records executable runtime versions from source, or asks the team for them in JSON 2 `setup.runtime_versions`. The planner must not guess or try alternatives. It uses validated recorded/team-specified versions to choose matching images and perform local preparation. Runtime answers are setup metadata, not application environment variables; changing an answer invalidates cached setup and approval. **Resolve simulator setup** can reassess unresolved source decisions while retaining compatible saved values and version answers. Newly required answers pause planning. The generated plan remains internal, not a third mandatory JSON editor. See [PLAN.md](PLAN.md#5-the-two-json-views) for the input contract.
 
-Operator model configuration lives in the ignored local configuration file, not in the intake UI. New environment creation starts from fresh imports, not saved snapshots. Healthy environments have no automatic expiry and remain active independently of browser tabs and new imports; the host and Docker supervisor must remain running.
+Operator model configuration lives in the ignored local configuration file, not in the intake UI. New environment creation starts from fresh imports, not saved snapshots. Healthy environments have no automatic expiry and remain active independently of browser tabs and new imports; the host and Podman engine must remain running.
 
 ## Responsibilities
 

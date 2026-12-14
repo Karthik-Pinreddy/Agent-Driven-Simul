@@ -1,14 +1,14 @@
 [Unit]
 Description=Manual sandbox portal and supervisor
-After=network-online.target docker.service
+After=network-online.target
 Wants=network-online.target
-Requires=docker.service
 
 [Service]
 Type=simple
 User=sandbox
 Group=sandbox
-SupplementaryGroups=docker
+PAMName=login
+Delegate=yes
 WorkingDirectory=/opt/manual-sandbox
 ExecStart=/usr/bin/python3 -B -m platform serve --state-root /var/lib/manual-sandbox --public-url https://portal.testing.example --apps-domain apps.testing.example --apps-port 443
 Restart=on-failure
@@ -16,7 +16,6 @@ RestartSec=10
 KillSignal=SIGINT
 TimeoutStopSec=180
 UMask=0077
-NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target

@@ -2,6 +2,9 @@
 * { box-sizing: border-box; }
 body { max-width: 1240px; margin: auto; padding: 2rem; }
 header, .section-title { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.header-controls { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; justify-content: flex-end; }
+#workspace-picker-label { margin: 0; font-size: .85rem; font-weight: 600; color: #375d88; }
+#workspace-picker { margin-top: .2rem; min-width: 18rem; max-width: 24rem; }
 h1 { margin: .25rem 0; font-size: 2.2rem; } h2 { font-size: 1.2rem; margin-top: 0; }
 .eyebrow { color: #375d88; font-size: .75rem; letter-spacing: .13em; font-weight: 700; }
 .intro, .hint, footer { color: #52647a; line-height: 1.6; }

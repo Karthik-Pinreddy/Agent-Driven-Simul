@@ -18,7 +18,7 @@ from platform import ROOT
 from platform.auth import AuthStore
 from platform.controller import Controller
 from platform.errors import RunnerError
-from platform.environment import DockerEnvironment, RunningStack
+from platform.environment import PodmanEnvironment, RunningStack
 from platform.storage import connect_database
 from platform.web import WebConfig, create_servers
 from tests.test_sources import zip_bytes
@@ -281,7 +281,7 @@ class PortalTests(unittest.TestCase):
         with create_server(("127.0.0.1", 0), self.root / "flow.sqlite3") as app:
             thread = threading.Thread(target=app.serve_forever, daemon=True)
             thread.start()
-            environment = MagicMock(spec=DockerEnvironment)
+            environment = MagicMock(spec=PodmanEnvironment)
             environment.__enter__.return_value = environment
             environment.prepare.return_value = {"web": ("image", "fingerprint")}
             environment.stack.return_value.__enter__.return_value = RunningStack("network", {"web": "web"}, {"web"})
@@ -290,7 +290,7 @@ class PortalTests(unittest.TestCase):
             environment.images = environment.containers = environment.networks = set()
             environment.cleanup_errors = []
             try:
-                with patch("platform.sessions.DockerEnvironment", return_value=environment):
+                with patch("platform.sessions.PodmanEnvironment", return_value=environment):
                     status, _, body = self.call("POST", "/api/sessions", {
                         "source_id": source["source_id"], "profile": source["profile"],
                         "approval": reviewed["approval"], "ttl_seconds": 30,

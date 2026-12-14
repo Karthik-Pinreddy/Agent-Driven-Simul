@@ -10,7 +10,12 @@
 <body>
 <header>
   <div><span class="eyebrow">ENVIRONMENT WORKSPACE</span><h1>Project Sandbox</h1></div>
-  <div><span id="identity"></span> <button id="logout" hidden>Sign out</button></div>
+  <div class="header-controls">
+    <label id="workspace-picker-label" hidden>Saved workspace
+      <select id="workspace-picker" hidden aria-label="Select saved workspace"></select>
+    </label>
+    <span id="identity"></span> <button id="logout" hidden>Sign out</button>
+  </div>
 </header>
 <p id="status" role="status" aria-live="polite"></p>
 <section id="login-panel">

@@ -80,7 +80,7 @@ def unlisted_images(images: list[str]) -> list[str]:
             missing.append(str(image))
             continue
         try:
-            completed = subprocess.run(["docker", "manifest", "inspect", image], capture_output=True, timeout=5)
+            completed = subprocess.run(["podman", "manifest", "inspect", image], capture_output=True, timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             continue
         if completed.returncode == 0:

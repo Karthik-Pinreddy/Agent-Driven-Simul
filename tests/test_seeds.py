@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from platform.environment import DockerEnvironment, ExecResult, ExecutionFailure
+from platform.environment import PodmanEnvironment, ExecResult, ExecutionFailure
 from platform.errors import RunnerError
 from platform.profile import ProjectProfile
 from platform.service_resources import seed_loader, seed_request
@@ -45,7 +45,7 @@ class ServiceSeedTests(unittest.TestCase):
         data["service_seeds"] = [{"service": "postgres", "path": "repositories/aa/seed/incident.sql", "target": "emu-postgres", "database": "orders"}]
         profile = ProjectProfile.parse(data)
         with tempfile.TemporaryDirectory() as directory:
-            environment = DockerEnvironment(profile, Path(directory))
+            environment = PodmanEnvironment(profile, Path(directory))
             environment.source_files = {"repositories/aa/seed/incident.sql": b"insert into t values (1);"}
             with patch.object(environment, "run", return_value=ExecResult(0, "")) as run:
                 environment._seed_service("container", "emu-postgres")

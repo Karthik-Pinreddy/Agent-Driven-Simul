@@ -12,6 +12,7 @@ let signedIn = false;
 let refreshing = false;
 let sessionRevision = '';
 let timingHistory = {active: {}, samples: {}};
+let savedWorkspaces = [];
 
 function displayedFindings(data) {
   const ready = data.findings;
@@ -198,6 +199,35 @@ function message(text, error = false, detail = '') {
   status.hidden = !text;
   status.classList.toggle('error', Boolean(text) && error);
 }
+function workspaceLabel(project) {
+  const state = String(project.state || 'saved').replaceAll('_', ' ');
+  const created = Number(project.created_at);
+  const stamp = Number.isFinite(created) && created > 0 ? new Date(created * 1000).toLocaleString() : 'unknown time';
+  return `${project.name || 'Workspace'} (${state}, ${stamp})`;
+}
+function renderWorkspacePicker() {
+  const picker = element('workspace-picker');
+  const label = element('workspace-picker-label');
+  picker.replaceChildren();
+  const blank = document.createElement('option');
+  blank.value = '';
+  blank.textContent = 'New environment (empty workspace)';
+  picker.appendChild(blank);
+  for (const workspace of savedWorkspaces) {
+    const option = document.createElement('option');
+    option.value = workspace.project_id;
+    option.textContent = workspaceLabel(workspace);
+    picker.appendChild(option);
+  }
+  picker.value = project?.project_id || '';
+  const visible = signedIn;
+  picker.hidden = !visible;
+  label.hidden = !visible;
+}
+async function loadWorkspaces() {
+  savedWorkspaces = await request('/api/projects');
+  renderWorkspacePicker();
+}
 async function request(path, options = {}) {
   const response = await fetch(path, {credentials: 'same-origin', ...options});
   const data = await response.json();
@@ -281,6 +311,7 @@ function resetIntake() {
   element('input-errors').replaceChildren();
   element('input-errors').hidden = true;
   updateSourceControls();
+  renderWorkspacePicker();
 }
 async function importSources() {
   const selected = [];
@@ -335,6 +366,7 @@ function showProject(data, replaceInputs = true) {
   element('inputs-json').disabled = !requiredInputsAvailable(data) || busy || environmentCreated;
   element('save-inputs').disabled = !requiredInputsAvailable(data) || busy || environmentCreated;
   updateSourceControls();
+  renderWorkspacePicker();
   element('generate-plan').textContent = blocked ? 'Resolve simulator setup' : 'Generate setup plan';
   element('generate-plan').disabled = busy || inputsDirty || environmentCreated || !canRequestSetup(data);
   element('approve-plan').checked = false;
@@ -380,7 +412,10 @@ async function loadIdentity() {
   element('login-panel').hidden = true;
   element('workspace').hidden = false;
   element('logout').hidden = false;
+  element('workspace-picker').hidden = false;
+  element('workspace-picker-label').hidden = false;
   if (data.janitor_error) message(`Cleanup monitor needs attention: ${data.janitor_error}`, true);
+  await loadWorkspaces();
   await refresh();
   const projectId = new URLSearchParams(location.search).get('project');
   if (projectId && !project) await action(async () => showProject(await request(`/api/projects/${encodeURIComponent(projectId)}`)));
@@ -398,8 +433,25 @@ element('logout').addEventListener('click', () => action(async () => {
   await post('/api/logout', {});
   signedIn = false;
   project = null;
+  savedWorkspaces = [];
   element('inputs-json').value = '';
   location.reload();
+}));
+element('workspace-picker').addEventListener('change', event => action(async () => {
+  const choice = event.target.value;
+  if (inputsDirty && !window.confirm('You have unsaved JSON 2 edits. Switch workspace anyway?')) {
+    event.target.value = project?.project_id || '';
+    return;
+  }
+  if (!choice) {
+    const freshUrl = new URL(location.href);
+    freshUrl.searchParams.delete('project');
+    history.replaceState(null, '', freshUrl.pathname + freshUrl.search);
+    resetIntake();
+    message('Ready for a new environment.');
+    return;
+  }
+  showProject(await request(`/api/projects/${encodeURIComponent(choice)}`));
 }));
 element('add-zip').addEventListener('click', () => addSourceRow('zip').focus());
 element('add-repo').addEventListener('click', () => addSourceRow('repo').focus());
@@ -425,6 +477,7 @@ element('source-form').addEventListener('submit', event => {
         const sources = await importSources();
         const name = (sources[0].provenance.name || 'Repository environment').replace(/\s+/g, ' ').slice(0, 100);
         showProject(await post('/api/projects', {name, source_ids: sources.map(source => source.source_id)}));
+        await loadWorkspaces();
       }
       showProject(await post(`/api/projects/${project.project_id}/analyze`, {revision: project.revision}));
     } finally {
@@ -477,6 +530,7 @@ element('delete-environment').addEventListener('click', () => action(async () =>
   freshUrl.searchParams.delete('project');
   history.replaceState(null, '', freshUrl.pathname + freshUrl.search);
   resetIntake();
+  await loadWorkspaces();
   message('Stopped environment deleted.');
   await refresh();
 }));
@@ -722,6 +776,7 @@ async function refresh() {
       container.appendChild(card);
     }
   } finally { refreshing = false; }
+  await loadWorkspaces();
 }
 element('refresh').addEventListener('click', () => action(refresh));
 element('evidence-form').addEventListener('submit', event => {

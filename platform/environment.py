@@ -1,4 +1,4 @@
-"""Docker-only execution of reviewed plans, with no host source mounts."""
+"""Podman-only execution of reviewed plans, with no host source mounts."""
 
 import io
 import ipaddress
@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 from platform.change_policy import is_check_path, path_matches, protected_from_command
 from platform.egress import PROXY_PORT, proxy_configuration, proxy_environment, proxy_image
@@ -43,13 +44,14 @@ class ExecResult:
         return self.log if self.raw_output is None else self.raw_output
 
 
-def source_archive(files: dict[str, bytes], user: str) -> bytes:
+def source_archive(files: dict[str, bytes], user: str, root: str = "source") -> bytes:
     buffer = io.BytesIO()
     uid, gid = (int(part) for part in user.split(":"))
     with tarfile.open(fileobj=buffer, mode="w") as archive:
-        directories = {"source"}
+        base = PurePosixPath(root)
+        directories = {str(item) for item in (base, *base.parents) if str(item) != "."}
         for name in files:
-            parent = PurePosixPath("source") / PurePosixPath(name).parent
+            parent = base / PurePosixPath(name).parent
             directories.update(str(item) for item in (parent, *parent.parents) if str(item) != ".")
         for name in sorted(directories, key=lambda item: (item.count("/"), item)):
             entry = tarfile.TarInfo(name)
@@ -57,7 +59,7 @@ def source_archive(files: dict[str, bytes], user: str) -> bytes:
             entry.mode, entry.uid, entry.gid = 0o755, uid, gid
             archive.addfile(entry)
         for name, content in sorted(files.items()):
-            entry = tarfile.TarInfo("source/" + name)
+            entry = tarfile.TarInfo(str(base / name))
             entry.size, entry.uid, entry.gid = len(content), uid, gid
             entry.mode = 0o644
             archive.addfile(entry, io.BytesIO(content))
@@ -104,7 +106,7 @@ class RunningStack:
     extra_networks: set[str] = field(default_factory=set)
 
 
-class DockerEnvironment:
+class PodmanEnvironment:
     def __init__(self, profile: ProjectProfile, directory: Path, cancel: threading.Event | None = None):
         self.profile = profile
         self.directory = directory
@@ -128,7 +130,7 @@ class DockerEnvironment:
         self.source_files: dict[str, bytes] = {}
         self.overlay_paths: set[str] = {item.path for item in profile.overlays}
 
-    def __enter__(self) -> "DockerEnvironment":
+    def __enter__(self) -> "PodmanEnvironment":
         self.directory.mkdir(parents=True, exist_ok=True)
         return self
 
@@ -147,11 +149,11 @@ class DockerEnvironment:
         if available <= 0:
             raise ExecutionFailure("output_limit", "The job exceeded its total captured-output limit.")
         try:
-            process = subprocess.Popen(["docker", *args], stdin=subprocess.PIPE if content is not None else subprocess.DEVNULL,
+            process = subprocess.Popen(["podman", *args], stdin=subprocess.PIPE if content is not None else subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                        env=None if env is None else {**os.environ, **env})
         except OSError as exc:
-            raise ExecutionFailure("setup_failure", "Docker could not be started. Check installation and PATH.") from exc
+            raise ExecutionFailure("setup_failure", "Podman could not be started. Check installation and PATH.") from exc
         captured = bytearray()
         exceeded = threading.Event()
 
@@ -207,7 +209,7 @@ class DockerEnvironment:
         self.command_index += 1
         (self.directory / f"{self.command_index:03d}-{stage}.log").write_text(log, encoding="utf-8")
         if reader.is_alive() or (writer and writer.is_alive()):
-            raise ExecutionFailure("setup_failure", "Docker I/O did not terminate cleanly.")
+            raise ExecutionFailure("setup_failure", "Podman I/O did not terminate cleanly.")
         if exceeded.is_set():
             raise ExecutionFailure("output_limit", "Captured output reached its limit; the capture is incomplete.")
         if failure:
@@ -224,23 +226,31 @@ class DockerEnvironment:
                 self.run(["pull", image], "image-pull", timeout=600)
                 result = self.run(["image", "inspect", "--format", "{{.Id}}", image], "image-inspect")
             identity = result.output.strip()
-            if not identity.startswith("sha256:") or len(identity) != 71:
-                raise ExecutionFailure("setup_failure", "Docker did not return a valid image identity.")
+            if re.fullmatch(r"[a-f0-9]{64}", identity):
+                identity = "sha256:" + identity
+            if not re.fullmatch(r"sha256:[a-f0-9]{64}", identity):
+                raise ExecutionFailure("setup_failure", "Podman did not return a valid image identity.")
             self.resolved_images[image] = identity
         return self.resolved_images[image]
 
     def require_local_linux(self) -> None:
-        server = self.run(["version", "--format", "{{.Server.Os}} {{.Server.Version}}"], "docker-preflight").output.split()
+        server = self.run(["version", "--format", "{{.Server.Os}} {{.Server.Version}}"], "podman-preflight").output.split()
         if len(server) != 2 or server[0] != "linux":
-            raise ExecutionFailure("setup_failure", "Manual sessions require a running Linux Docker engine.")
+            raise ExecutionFailure("setup_failure", "Manual sessions require a running Linux Podman engine.")
         major = server[1].split(".", 1)[0]
-        if not major.isdecimal() or int(major) < 28:
-            raise ExecutionFailure("setup_failure", "Manual sessions require Docker Engine 28 or newer for loopback port isolation.")
-        host = os.environ.get("DOCKER_HOST", "")
-        if not host or os.environ.get("DOCKER_CONTEXT"):
-            host = self.run(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], "docker-context").output.strip()
-        if not host.startswith(("unix://", "npipe://")):
-            raise ExecutionFailure("needs_information", "This milestone requires a local Docker engine so loopback application URLs reach the tester. Remote Docker access is not configured.")
+        if not major.isdecimal() or int(major) < 5:
+            raise ExecutionFailure("setup_failure", "Manual sessions require Podman 5 or newer.")
+        if os.environ.get("CONTAINER_HOST") or os.environ.get("CONTAINER_CONNECTION"):
+            raise ExecutionFailure("needs_information", "Explicit Podman remote connections are not supported. Use the local engine or the default Podman machine.")
+        if os.name == "nt":
+            try:
+                connections = json.loads(self.run(["system", "connection", "list", "--format", "json"], "podman-connections").output)
+                defaults = [item for item in connections if item.get("Default")]
+                uri = urlsplit(defaults[0]["URI"]) if len(defaults) == 1 and defaults[0].get("IsMachine") else None
+                if uri is None or uri.scheme != "ssh" or uri.hostname not in {"127.0.0.1", "::1", "localhost"}:
+                    raise ValueError("not a local Podman machine")
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                raise ExecutionFailure("needs_information", "Select a local Podman machine as the default connection.") from None
 
     def network(self, phase: str, *, internal: bool = True) -> str:
         name = f"{self.prefix}-{phase}"
@@ -270,11 +280,11 @@ class DockerEnvironment:
             args += ["--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "CHOWN",
                      "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE"]
         args += ["--security-opt", "no-new-privileges:true", "--init",
-                "--log-driver", "local", "--log-opt", f"max-size={self.profile.log_limit_mb}m", "--log-opt", "max-file=2"]
+                "--log-driver", "k8s-file", "--log-opt", f"max-size={self.profile.log_limit_mb}m"]
         if network not in {"none", "bridge"}:
             args += ["--network-alias", alias]
         if application:
-            args += ["--workdir", "/work", "--entrypoint", "sleep", "--env", "HOME=/tmp"]
+            args += ["--workdir", "/", "--entrypoint", "sleep", "--env", "HOME=/tmp"]
         elif workdir:
             args += ["--workdir", workdir]
         elif entrypoint:
@@ -373,7 +383,7 @@ class DockerEnvironment:
         result = self.run(["inspect", "--format", "{{json .NetworkSettings.Ports}}", gateway], "application-ports")
         bindings = json.loads(result.output)
         if not isinstance(bindings, dict):
-            raise ExecutionFailure("setup_failure", "Docker did not return application port bindings.")
+            raise ExecutionFailure("setup_failure", "Podman did not return application port bindings.")
         endpoints = []
         for port in app.ports:
             number = self._published_host_port(bindings.get(f"{mapping[port.container_port]}/tcp"), port.container_port)
@@ -385,7 +395,7 @@ class DockerEnvironment:
 
     @staticmethod
     def _published_host_port(entries: object, expected: int) -> str | None:
-        """Accept the application's own port. Docker Desktop may report the loopback publish as 0.0.0.0."""
+        """Accept only the application's own port bound to IPv4 loopback."""
         if not isinstance(entries, list) or not entries:
             return None
         found = None
@@ -394,7 +404,7 @@ class DockerEnvironment:
                 return None
             host = entry.get("HostIp")
             number = entry.get("HostPort")
-            if host not in {"127.0.0.1", "0.0.0.0", "::", "::1", ""} or not isinstance(number, str) or not number.isdecimal():
+            if host != "127.0.0.1" or not isinstance(number, str) or not number.isdecimal():
                 return None
             if int(number) != expected:
                 return None
@@ -563,7 +573,7 @@ class DockerEnvironment:
         for app in self.profile.applications:
             identity = self._build_image(app, files, network) if app.build_image is not None else self.resolve_image(app.image)
             container = self.application(app, identity, network if app.install_network else "none", preparation_proxy=app.install_network)
-            self.run(["cp", "-a", "-", container + ":/work"], "source-copy", content=source_archive(files, app.user))
+            self.run(["cp", "-a", "-", container + ":/"], "source-copy", content=source_archive(files, app.user, "work/source"))
             self.execute(container, Command(("sh", "-c", "command -v sha256sum")), "toolchain-check", app=app)
             fingerprint = self.fingerprint(container, protected)
             for command in app.install:
@@ -613,8 +623,7 @@ class DockerEnvironment:
             for key, value in {**self.runtime_proxy_environment, **build.args}.items():
                 args += ["--build-arg", f"{key}={value}"]
             args.append(str(root))
-            # BuildKit's default builder cannot attach to a custom network; the classic builder can.
-            self.run(args, f"{app.name}-image-build", timeout=min(1800, self.profile.timeout), env={"DOCKER_BUILDKIT": "0"})
+            self.run(args, f"{app.name}-image-build", timeout=min(1800, self.profile.timeout))
         return self.resolve_image(tag)
 
     def _write_overlays(self, container: str, app: Application) -> None:
@@ -718,7 +727,7 @@ class DockerEnvironment:
         return None if rewritten == command else rewritten
 
     def _probe_host(self, container: str) -> str:
-        """Docker DNS cannot resolve a container name longer than a 63-character label."""
+        """Container DNS names cannot exceed a 63-character label."""
         if container in self.probe_hosts:
             return self.probe_hosts[container]
         if len(container) <= 63 and container.replace("-", "").isalnum() and "-" not in {container[0], container[-1]}:
@@ -982,7 +991,7 @@ class DockerEnvironment:
 
     def _cleanup_command(self, args: list[str]) -> bool:
         try:
-            result = subprocess.run(["docker", *args], capture_output=True, timeout=30, check=False)
+            result = subprocess.run(["podman", *args], capture_output=True, timeout=30, check=False)
             if result.returncode:
                 self.cleanup_errors.append(redact(result.stderr.decode("utf-8", errors="replace")[:2000], self.secrets))
             return result.returncode == 0

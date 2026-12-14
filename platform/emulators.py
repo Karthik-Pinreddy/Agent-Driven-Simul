@@ -1,4 +1,4 @@
-"""Assign one Docker emulator container for each service this platform can simulate."""
+"""Assign one Podman emulator container for each service this platform can simulate."""
 
 import json
 import re
@@ -259,7 +259,7 @@ def declare_service_secrets(plan: dict, service: str, entry: dict) -> None:
 def emulator_instructions() -> str:
     """Prompt text kept identical to the simulator register."""
     lines = [
-        "The platform can emulate the following services in Docker for any project. "
+        "The platform can emulate the following services in Podman for any project. "
         "This is the platform simulator set, not a list taken from one uploaded project and not an application-framework catalogue. "
         "When the code needs one of these capabilities, mark that dependency emulated and do not ask the team for its endpoint, "
         "key, account, connection string, or local password. The platform creates the container, its address, port, and local credential, "
@@ -273,7 +273,7 @@ def emulator_instructions() -> str:
         "Queue, Table, File, and Data Lake APIs are not blob operations. S3 is not Azure Blob. "
         "Unknown compatibility stays unknown and must not become a speculative credential question. "
         "Do not choose a simulator image tag or emulator version. During emulator assignment the platform reads the client and service API versions stated in manifests and source, and selects the registered image that supports them. The setup plan keeps the install command it was given. A pinned client newer than every registered image blocks assignment. "
-        "A capability that is not listed here is not a Docker container. Do not mark it emulated. When the source reads its endpoint, key, API version, or deployment or engine name, that value is a team input and is not pulled as an image."
+        "A capability that is not listed here is not a supported container. Do not mark it emulated. When the source reads its endpoint, key, API version, or deployment or engine name, that value is a team input and is not pulled as an image."
     )
     return "\n".join(lines)
 
@@ -446,8 +446,8 @@ def _mark_external(dependency: dict) -> None:
     capabilities = [item for item in dependency.get("capabilities") or [] if isinstance(item, str) and item.strip()]
     dependency["provisioning"] = "external"
     dependency["local_assessment"] = {
-        "candidate": "docker emulator", "outcome": "incompatible",
-        "reason": "No Docker emulator covers these capabilities.",
+        "candidate": "podman emulator", "outcome": "incompatible",
+        "reason": "No Podman emulator covers these capabilities.",
         "unmet_capabilities": capabilities or ["external service API"]}
 
 
@@ -748,7 +748,7 @@ def stabilize_questions(analysis: dict, repositories: dict[str, dict[str, bytes]
     """Make version and input questions follow the source, not one model's wording.
 
     The same files produce the same runtime questions. An endpoint, key, or
-    connection string is a team question only when no Docker emulator covers it
+    connection string is a team question only when no Podman emulator covers it
     and the source actually reads that name. Names the model invented are removed.
     """
     from platform.source_evidence import SourceEvidence
@@ -789,7 +789,7 @@ def stabilize_questions(analysis: dict, repositories: dict[str, dict[str, bytes]
             requirements[name] = {
                 "type": "string", "required": True,
                 "sensitive": bool(re.search(r"(key|token|secret|password|credential|connection)", name, re.I)),
-                "reason": "The source reads this value and no Docker emulator covers it.",
+                "reason": "The source reads this value and no Podman emulator covers it.",
                 "binding": "environment", "provided_by": "team", "dependency": dependency,
                 "evidence": [citation]}
     assign_emulators(analysis, repositories)
@@ -808,10 +808,10 @@ def _external_dependency(component: dict, citation: dict) -> str:
         return name
     component["dependencies"].append({
         "name": name, "provisioning": "external",
-        "reason": "The source reads this value and no Docker emulator covers it.",
+        "reason": "The source reads this value and no Podman emulator covers it.",
         "capabilities": ["external service"], "evidence": [citation],
-        "local_assessment": {"candidate": "docker emulator", "outcome": "incompatible",
-                             "reason": "No Docker emulator covers this setting.",
+        "local_assessment": {"candidate": "podman emulator", "outcome": "incompatible",
+                             "reason": "No Podman emulator covers this setting.",
                              "unmet_capabilities": ["external service"]}})
     return name
 

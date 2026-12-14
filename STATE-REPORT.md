@@ -1,5 +1,7 @@
 # Project Sandbox — State Report
 
+This report records earlier Docker-based verification, not the current runtime. The current runner uses Podman; see [README.md](README.md) for current requirements and commands.
+
 **Date:** 23 November 2026
 **Repository:** `Agent-Driven-Simul` (working copy, 2 upstream commits + uncommitted changes described here)
 **Purpose of this document:** record where the project stood before this engagement, every change made, where it stands now, and the exact steps left to run it end to end for the SWAT root-cause use case.
@@ -143,7 +145,7 @@ Receive any codebase, spin up a local Docker environment with **mocked external 
 | 7 | Second live run: Dockerfile + file config | A .NET or Node repo with its own Dockerfile and `appsettings.json`/`.env`. Expect `build_image` in the plan and `config_file_bindings` for file keys. |
 | 8 | Third live run: record → replay | Switch the external to `record` with a real `upstream` + real key; use the app; stop; take `reports/<id>/recordings/*.json`; re-upload with the recordings and confirm they replay in `mock` mode. |
 | 9 | Fourth live run: failure revision | Force an install failure (bad package pin in the repo), then use **Ask the agent to revise the plan from the failure log**; verify the resolution names the failed command. |
-| 10 | Docker-gated tests | `$env:RUN_DOCKER_TESTS='1'; py -3.11 -B -m unittest discover -v` |
+| 10 | Current Podman-gated tests | `$env:RUN_PODMAN_TESTS='1'; py -3.11 -B -m unittest discover -v` |
 
 ### 5.2 Likely follow-ups after the live runs
 

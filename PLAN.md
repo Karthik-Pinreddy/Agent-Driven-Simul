@@ -1,5 +1,7 @@
 # Agent-driven environment preparation: implementation plan
 
+The current runner uses Podman. Docker-specific runtime references below describe historical implementation or planning; see [README.md](README.md) for current operating instructions.
+
 **Updated: 23 November 2026.**
 
 **Delivered on 23 November 2026 (see README sections 9a, 10, 10a):**

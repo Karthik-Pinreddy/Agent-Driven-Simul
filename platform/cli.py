@@ -20,7 +20,7 @@ from platform.web import WebConfig, serve
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Create temporary Docker environments for human testing. No automatic application tests or verdicts.")
+    parser = argparse.ArgumentParser(description="Create temporary Podman environments for human testing. No automatic application tests or verdicts.")
     commands = parser.add_subparsers(dest="command", required=True)
 
     def command(name: str, help: str):

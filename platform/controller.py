@@ -323,7 +323,7 @@ class Controller:
                     "supplied": supplied, "authenticated": False})
         findings["platform_capabilities"] = {"runtime_network": {"mode": "internet"},
             "application_directories": application_directories(analysis),
-            "runner": "Linux Docker with reviewed public images and non-root setup commands",
+            "runner": "Linux Podman with reviewed public images and non-root setup commands",
             "secret_injection": "Runtime only; unavailable during dependency preparation",
             "application_testing": False}
         plan = validate_plan(analyze(repositories, self.shutdown, progress, settings, planning=findings), findings, repositories)
