@@ -21,9 +21,6 @@ from platform.discovery import excluded, inspect_project, source_digest, source_
 from platform.errors import RunnerError
 from platform.storage import connect_database, identifier
 
-MAX_FILE = 8 * 1024 * 1024
-MAX_SOURCE = 64 * 1024 * 1024
-MAX_FILES = 10000
 DEFAULT_GIT_HOSTS = ("github.com", "dev.azure.com", "gitlab.com")
 
 
@@ -40,13 +37,13 @@ def safe_path(name: str) -> str:
 
 
 def _validate_files(files: dict[str, bytes]) -> dict[str, bytes]:
-    if not files or len(files) > MAX_FILES or sum(map(len, files.values())) > MAX_SOURCE:
-        raise RunnerError("Source must contain 1-10,000 files and at most 64 MiB after filtering.")
+    if not files:
+        raise RunnerError("Source must contain at least one file after filtering.")
     names = set()
     for name, content in files.items():
         safe_path(name)
-        if name.casefold() in names or len(content) > MAX_FILE:
-            raise RunnerError("Source contains colliding names or a file larger than 8 MiB.")
+        if name.casefold() in names:
+            raise RunnerError("Source contains colliding names.")
         names.add(name.casefold())
         if content.startswith(b"version https://git-lfs.github.com/spec/"):
             raise RunnerError("Git LFS content is not included. Supply an export with the actual files.")
@@ -54,17 +51,11 @@ def _validate_files(files: dict[str, bytes]) -> dict[str, bytes]:
 
 
 def _read_zip(content: bytes) -> tuple[dict[str, bytes], str | None]:
-    if len(content) > MAX_SOURCE:
-        raise RunnerError("ZIP upload exceeds 64 MiB.")
     files: dict[str, bytes] = {}
     seen: set[str] = set()
-    total = 0
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            members = archive.infolist()
-            if len(members) > MAX_FILES:
-                raise RunnerError("ZIP contains more than 10,000 entries.")
-            for entry in members:
+            for entry in archive.infolist():
                 path = safe_path(entry.orig_filename)
                 mode = stat.S_IFMT(entry.external_attr >> 16)
                 if mode not in (0, stat.S_IFREG, stat.S_IFDIR) or entry.flag_bits & 1:
@@ -74,12 +65,9 @@ def _read_zip(content: bytes) -> tuple[dict[str, bytes], str | None]:
                 if path.casefold() in seen:
                     raise RunnerError("ZIP has duplicate or case-colliding paths.")
                 seen.add(path.casefold())
-                total += entry.file_size
-                if entry.file_size > MAX_FILE or total > MAX_SOURCE:
-                    raise RunnerError("Uncompressed ZIP exceeds the source limits.")
                 if not excluded(path):
                     with archive.open(entry) as stream:
-                        data = stream.read(MAX_FILE + 1)
+                        data = stream.read()
                     if len(data) != entry.file_size:
                         raise RunnerError("ZIP entry size does not match its contents.")
                     files[path] = data
@@ -203,28 +191,20 @@ def read_repository(url: str, revision: str = "", *, allowed_hosts: tuple[str, .
             raise RunnerError("Git submodules need an explicit complete source export; they are not fetched implicitly.")
         archive_path = root / "source.tar"
         run("archive", "--format=tar", commit, output=archive_path)
-        if archive_path.stat().st_size > MAX_SOURCE + MAX_FILES * 1024:
-            raise RunnerError("Repository export exceeds the source limit.")
         files = {}
-        total = 0
         with tarfile.open(archive_path) as archive:
-            for index, member in enumerate(archive):
-                if index >= MAX_FILES:
-                    raise RunnerError("Repository contains more than 10,000 entries.")
+            for member in archive:
                 path = safe_path(member.name)
                 if member.isdir():
                     continue
                 if not member.isfile():
                     raise RunnerError("Repository links and special files are not supported.")
-                total += member.size
-                if member.size > MAX_FILE or total > MAX_SOURCE:
-                    raise RunnerError("Repository exceeds source limits.")
                 if not excluded(path):
                     stream = archive.extractfile(member)
                     if stream is None:
                         raise RunnerError("Git archive entry cannot be read.")
                     with stream:
-                        files[path] = stream.read(MAX_FILE + 1)
+                        files[path] = stream.read()
         return _validate_files(files), {"kind": "git", "url": url, "ref": revision, "commit": commit}
 
 
@@ -306,18 +286,13 @@ class ProjectStore:
     def create(self, owner: str, name: str, source_ids: list[str]) -> dict:
         if not isinstance(name, str) or not re.fullmatch(r"[^\x00-\x1f\x7f]{1,120}", name) or not name.strip():
             raise RunnerError("Provide a project name of 1-120 characters on one line.")
-        if (not isinstance(source_ids, list) or not 1 <= len(source_ids) <= MAX_FILES
+        if (not isinstance(source_ids, list) or not source_ids
                 or any(not isinstance(value, str) for value in source_ids)
                 or len(set(source_ids)) != len(source_ids)):
-            raise RunnerError("Import distinct sources within the combined 10,000-file project limit.")
+            raise RunnerError("Import at least one source, and do not repeat a source.")
         repositories = []
-        total_files, total_bytes = 0, 0
         for source_id in source_ids:
-            directory, metadata = self.sources.get(source_id, owner)
-            total_files += metadata["files"]
-            total_bytes += metadata["bytes"] if "bytes" in metadata else sum(map(len, source_files(directory).values()))
-            if total_files > MAX_FILES or total_bytes > MAX_SOURCE:
-                raise RunnerError("Combined project source exceeds 64 MiB or 10,000 files.")
+            _directory, metadata = self.sources.get(source_id, owner)
             repositories.append({"repository_id": source_id, "source_id": source_id,
                                  "source_digest": metadata["source_digest"], "files": metadata["files"],
                                  "provenance": metadata["provenance"]})

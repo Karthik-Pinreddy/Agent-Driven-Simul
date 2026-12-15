@@ -223,6 +223,9 @@ function renderWorkspacePicker() {
   const visible = signedIn;
   picker.hidden = !visible;
   label.hidden = !visible;
+  const remove = element('delete-workspace');
+  remove.hidden = !visible;
+  remove.disabled = !project?.project_id;
 }
 async function loadWorkspaces() {
   savedWorkspaces = await request('/api/projects');
@@ -329,7 +332,6 @@ async function importSources() {
     }
     let source;
     if (input.type === 'file') {
-      if (value.size > 64 * 1024 * 1024) throw new Error(`${value.name} exceeds the 64 MiB ZIP upload limit.`);
       message(`Importing ${value.name}...`);
       source = await request('/api/sources/zip', {method: 'POST', headers: {'Content-Type': 'application/zip', 'X-Filename': encodeURIComponent(value.name)}, body: value});
     } else {
@@ -452,6 +454,19 @@ element('workspace-picker').addEventListener('change', event => action(async () 
     return;
   }
   showProject(await request(`/api/projects/${encodeURIComponent(choice)}`));
+}));
+element('delete-workspace').addEventListener('click', () => action(async () => {
+  if (!project?.project_id) throw new Error('Select a saved workspace to delete.');
+  const name = project.name || 'this workspace';
+  if (!window.confirm(`Delete workspace "${name}"? Its analysis, setup plan and saved inputs are removed from the list. This cannot be undone.`)) return;
+  await post(`/api/projects/${encodeURIComponent(project.project_id)}/delete`, {});
+  const freshUrl = new URL(location.href);
+  freshUrl.searchParams.delete('project');
+  history.replaceState(null, '', freshUrl.pathname + freshUrl.search);
+  resetIntake();
+  await loadWorkspaces();
+  message(`Workspace "${name}" deleted.`);
+  await refresh();
 }));
 element('add-zip').addEventListener('click', () => addSourceRow('zip').focus());
 element('add-repo').addEventListener('click', () => addSourceRow('repo').focus());

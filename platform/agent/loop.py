@@ -184,10 +184,13 @@ def analyze(repositories: dict[str, dict[str, bytes]], cancelled: threading.Even
                                 component_ids=[component["component_id"] for component in planning["components"]])), "strict": True}})
     from platform.facts.pack import build_fact_pack
     from platform.stages.analysis.instructions import FACT_PACK_RULE
-    initial = tools.initial_context(preload=planning is None and reviewing is None)
+    # The local source scan can take minutes on a large upload; keep the project record alive so it is not marked interrupted.
+    with OperationHeartbeat(progress, "Scanning source files for settings and entry points. This can take a few minutes on large uploads.", 20.0):
+        initial = tools.initial_context(preload=planning is None and reviewing is None)
+        fact_pack = build_fact_pack(repositories)
     initial_message = {
         **initial,
-        "fact_pack": build_fact_pack(repositories),
+        "fact_pack": fact_pack,
         "request": ("Reassess only the unresolved components." if reviewing is not None else
                 "Generate the setup plan." if planning is not None else
                 "Analyze these related repositories and identify the environment setup and missing inputs. No application testing. " + FACT_PACK_RULE),

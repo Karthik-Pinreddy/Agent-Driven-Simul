@@ -41,7 +41,6 @@ def source_files(root: Path) -> dict[str, bytes]:
         raise ProfileError("Source must be a regular local directory, not a link.")
     root = root.resolve()
     files: dict[str, bytes] = {}
-    total = 0
     for directory, directories, names in os.walk(root, followlinks=False):
         directories[:] = sorted(name for name in directories if not excluded((Path(directory) / name).relative_to(root).as_posix()))
         for name in directories + sorted(names):
@@ -56,10 +55,7 @@ def source_files(root: Path) -> dict[str, bytes]:
             if not stat.S_ISREG(candidate.stat().st_mode):
                 raise ProfileError(f"Source contains a special file: {relative}")
             with candidate.open("rb") as stream:
-                content = stream.read(8 * 1024 * 1024 + 1)
-            total += len(content)
-            if len(content) > 8 * 1024 * 1024 or total > 64 * 1024 * 1024 or len(files) >= 10000:
-                raise ProfileError("Source exceeds the limit: 8 MiB/file, 64 MiB total, or 10,000 files.")
+                content = stream.read()
             files[relative] = content
     if not files:
         raise ProfileError("No source files remain after excluding generated files and common secret files.")

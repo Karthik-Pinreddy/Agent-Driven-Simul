@@ -111,8 +111,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "import-source":
             if args.zip:
-                if args.zip.stat().st_size > 64 * 1024 * 1024:
-                    raise RunnerError("ZIP exceeds the 64 MiB input limit.")
                 files, provenance = read_zip_bundle(args.zip.read_bytes(), args.zip.name)
             elif args.repo:
                 files, provenance = read_repository(

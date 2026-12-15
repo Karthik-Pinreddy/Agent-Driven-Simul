@@ -156,15 +156,13 @@ def link_python_settings(files: dict[str, bytes]) -> dict[str, dict[str, Setting
         except (SyntaxError, UnicodeError, RecursionError):
             continue
 
-    def environment_reader(function: ast.AST, tree: ast.AST) -> int | None:
-        modules, mappings, getters = set(), set(), set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                modules.update(alias.asname or alias.name for alias in node.names if alias.name == "os")
-            elif isinstance(node, ast.ImportFrom) and node.module == "os":
-                mappings.update(alias.asname or alias.name for alias in node.names if alias.name == "environ")
-                getters.update(alias.asname or alias.name for alias in node.names if alias.name == "getenv")
+    bindings: dict[int, tuple[set[str], set[str], set[str]]] = {}
 
+    def environment_reader(function: ast.AST, tree: ast.AST) -> int | None:
+        # The os imports belong to the module, so compute them once per file rather than once per function.
+        if id(tree) not in bindings:
+            bindings[id(tree)] = _os_bindings(tree)
+        modules, mappings, getters = bindings[id(tree)]
         def environment(node) -> bool:
             return (isinstance(node, ast.Name) and node.id in mappings or
                     isinstance(node, ast.Attribute) and node.attr == "environ"

@@ -5,6 +5,9 @@ header, .section-title { display: flex; align-items: center; justify-content: sp
 .header-controls { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; justify-content: flex-end; }
 #workspace-picker-label { margin: 0; font-size: .85rem; font-weight: 600; color: #375d88; }
 #workspace-picker { margin-top: .2rem; min-width: 18rem; max-width: 24rem; }
+.icon-button { align-self: flex-end; display: inline-flex; align-items: center; justify-content: center; margin: 0; padding: .6rem; background: white; color: #a12a2a; border-color: #d3a4a4; }
+.icon-button:hover:not(:disabled) { background: #fbeeee; border-color: #a12a2a; }
+.icon-button[hidden] { display: none; }
 h1 { margin: .25rem 0; font-size: 2.2rem; } h2 { font-size: 1.2rem; margin-top: 0; }
 .eyebrow { color: #375d88; font-size: .75rem; letter-spacing: .13em; font-weight: 700; }
 .intro, .hint, footer { color: #52647a; line-height: 1.6; }

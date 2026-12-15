@@ -604,8 +604,6 @@ class PodmanEnvironment:
         if not dockerfile_path.startswith(context_dir):
             raise ExecutionFailure("setup_failure", "The Dockerfile must be inside its build context.")
         context_files = {path[len(context_dir):]: content for path, content in files.items() if path.startswith(context_dir)}
-        if sum(map(len, context_files.values())) > 64 * 1024 * 1024:
-            raise ExecutionFailure("setup_failure", "The build context exceeds the 64 MiB source budget.")
         tag = f"{self.prefix}-{app.name}-built:local"
         self.images.add(tag)
         with tempfile.TemporaryDirectory(prefix="build-", dir=self.directory) as temporary:

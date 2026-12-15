@@ -32,9 +32,6 @@ class RepositoryTools:
         self.documentation_hosts = documentation_hosts
         self.documents: dict[str, dict] = {}
         self.document_lines: set[tuple[str, int]] = set()
-        total = sum(len(content) for files in repositories.values() for content in files.values())
-        if total > 64 * 1024 * 1024 or sum(map(len, repositories.values())) > 10000:
-            raise RunnerError("Combined project source exceeds 64 MiB or 10,000 files. Split the project or remove generated content.")
         self.paths = {identity: sorted(files, key=lambda path: (_source_priority(path), path.count("/"), path))
                       for identity, files in repositories.items()}
         candidates = {identity: [path for path in paths if _source_priority(path) < 9]

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from platform import ROOT
 from platform.errors import RunnerError
-from platform.sources import MAX_FILE, ProjectStore, SourceStore, read_repository, read_zip
+from platform.sources import ProjectStore, SourceStore, read_repository, read_zip
 
 
 def zip_bytes(files: dict[str, bytes]) -> bytes:
@@ -69,10 +69,11 @@ class SourceTests(unittest.TestCase):
             with self.subTest(content_size=len(content)), self.assertRaises(RunnerError):
                 read_zip(content)
 
-    def test_file_size_and_lfs_pointer_require_explicit_supported_source(self) -> None:
-        for content in (b"x" * (MAX_FILE + 1), b"version https://git-lfs.github.com/spec/v1\noid abc"):
-            with self.subTest(size=len(content)), self.assertRaises(RunnerError):
-                read_zip(zip_bytes({"large": content}))
+    def test_lfs_pointer_requires_explicit_supported_source_and_large_files_are_accepted(self) -> None:
+        with self.assertRaises(RunnerError):
+            read_zip(zip_bytes({"large": b"version https://git-lfs.github.com/spec/v1\noid abc"}))
+        large = b"x" * (9 * 1024 * 1024)
+        self.assertEqual(read_zip(zip_bytes({"large": large, "app.py": b"pass"}))["large"], large)
 
     def test_snapshots_are_owned_hash_verified_and_include_reviewable_profile(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

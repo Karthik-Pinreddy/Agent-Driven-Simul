@@ -27,8 +27,6 @@ def combined_source(repositories: dict[str, dict[str, bytes]], generated_files: 
             raise RunnerError("Generated files must be separate setup artifacts under .sandbox/.")
         names.add(normalized.casefold())
         result[normalized] = content.encode("utf-8")
-    if len(result) > 10000 or sum(map(len, result.values())) > 64 * 1024 * 1024:
-        raise RunnerError("Combined source and generated setup exceed the source budget.")
     return result
 
 

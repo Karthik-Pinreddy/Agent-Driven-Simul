@@ -602,6 +602,55 @@ class FactPackTests(unittest.TestCase):
         self.assertEqual(set(team_requirements(analysis["components"][0])), {"ACCOUNT_NAME", "FILESYSTEM"})
 
 
+class AutoScopeFallbackTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.controller = Controller(Path(temporary.name))
+        self.addCleanup(self.controller.close)
+
+    def test_analysis_retries_with_a_focused_scope_after_output_limit(self):
+        repository = "d" * 32
+        files = {"app.py": b"import os\nAPP_SECRET = os.getenv('APP_SECRET')\n"}
+        files.update({f"docs/guide-{index:03d}.md": b"# guide\n" * 400 for index in range(320)})
+        source = self.controller.sources.create("audit", files, {"kind": "zip"})
+        project = self.controller.projects.create("audit", "Fallback", [source["source_id"]])
+        project = self.controller.projects.update(project["project_id"], "audit", project["revision"], {"state": "analyzing"})
+        calls = []
+
+        def fake_analyze(repositories, cancelled, progress, settings):
+            calls.append(sum(len(item) for item in repositories.values()))
+            if len(calls) == 1:
+                raise RunnerError("The model response reached its output limit before completing structured findings. Narrow the source selection and retry.")
+            return _findings(repository, [_component(repository, "web", "APP_SECRET", 2)])
+
+        with patch("platform.controller.analyze", side_effect=fake_analyze):
+            self.controller._analyze_project("audit", project, object())
+        saved = self.controller.projects.get(project["project_id"], "audit")
+        self.assertEqual(calls, sorted(calls, reverse=True))
+        self.assertEqual(len(calls), 2)
+        self.assertLess(calls[1], calls[0])
+        self.assertEqual(saved["state"], "needs_inputs", saved.get("error"))
+        self.assertIn("focused-analysis fallback", " ".join(saved["analysis"]["limitations"]))
+
+    def test_non_scope_failure_does_not_retry(self):
+        source = self.controller.sources.create("audit", {"app.py": b"print('ok')\n"}, {"kind": "zip"})
+        project = self.controller.projects.create("audit", "NoRetry", [source["source_id"]])
+        project = self.controller.projects.update(project["project_id"], "audit", project["revision"], {"state": "analyzing"})
+        calls = []
+
+        def fake_analyze(repositories, cancelled, progress, settings):
+            calls.append(1)
+            raise RunnerError("Synthetic provider failure.")
+
+        with patch("platform.controller.analyze", side_effect=fake_analyze):
+            self.controller._analyze_project("audit", project, object())
+        saved = self.controller.projects.get(project["project_id"], "audit")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(saved["state"], "analysis_failed")
+        self.assertEqual(saved["error"], "Synthetic provider failure.")
+
+
 class FindingsRepairTests(unittest.TestCase):
     def test_a_misnamed_input_is_dropped_and_an_incomplete_external_dependency_is_unknown(self):
         repository = "c" * 32

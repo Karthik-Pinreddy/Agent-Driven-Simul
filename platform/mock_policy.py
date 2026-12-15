@@ -16,6 +16,7 @@ DEFAULT_MODE = "mock"
 _ENDPOINT_NAME = re.compile(r"(ENDPOINT|URL|URI|HOST|BASE|ADDRESS|SERVER)", re.I)
 _VERSION_NAME = re.compile(r"(API[_-]?VERSION|VERSION)", re.I)
 _NAME_NAME = re.compile(r"(DEPLOYMENT|MODEL|INDEX|CONTAINER|DATABASE|TENANT|ACCOUNT|NAMESPACE|PROJECT|REGION|SCOPE)", re.I)
+_DEPENDENCY_BLOCKER = re.compile(r"^Resolve dependency ([^/\s]+)/(.+?) before requesting inputs\.?$", re.I)
 
 
 def _is_switchable(dependency: dict) -> bool:
@@ -55,6 +56,42 @@ def chosen_upstreams(inputs: dict | None) -> dict[tuple[str, str, str], str]:
             for entry in entries if isinstance(entry, dict) and isinstance(entry.get("upstream"), str) and entry["upstream"]}
 
 
+def _needs_dependency_resolution(dependency: dict) -> bool:
+    from platform.project_inputs import external_required
+
+    if not isinstance(dependency, dict):
+        return False
+    provisioning = dependency.get("provisioning")
+    if provisioning == "unknown":
+        return True
+    if provisioning == "external":
+        return not external_required(dependency)
+    return False
+
+
+def _prune_dependency_blockers(analysis: dict) -> None:
+    blockers = analysis.get("blockers")
+    if not isinstance(blockers, list):
+        return
+    dependencies = {(component.get("component_id"), dependency.get("name")): dependency
+                    for component in analysis.get("components") or []
+                    for dependency in component.get("dependencies") or []
+                    if isinstance(component, dict) and isinstance(dependency, dict)}
+    kept = []
+    for blocker in blockers:
+        if not isinstance(blocker, str):
+            kept.append(blocker)
+            continue
+        match = _DEPENDENCY_BLOCKER.match(blocker.strip())
+        if not match:
+            kept.append(blocker)
+            continue
+        dependency = dependencies.get((match.group(1), match.group(2)))
+        if dependency is None or _needs_dependency_resolution(dependency):
+            kept.append(blocker)
+    analysis["blockers"] = kept
+
+
 def apply_mock_policy(analysis: dict, inputs: dict | None = None) -> bool:
     """Set each switchable dependency to mock, record, or real and move its settings' ownership accordingly. Returns True on change."""
     from platform.project_inputs import external_required
@@ -89,6 +126,7 @@ def apply_mock_policy(analysis: dict, inputs: dict | None = None) -> bool:
                         requirement["status"] = "missing"
     if "blockers" in analysis:
         analysis["blockers"] = [blocker for blocker in before_blockers if blocker not in resolved_blockers]
+        _prune_dependency_blockers(analysis)
     return before != analysis.get("components") or before_blockers != analysis.get("blockers", [])
 
 

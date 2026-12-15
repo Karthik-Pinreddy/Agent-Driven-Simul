@@ -125,6 +125,8 @@ Optional operator budgets, also read from `.env` or the process environment:
 
 A zero budget does not mean unlimited provider capacity. Deployment throughput, context limits, source limits, cancellation, and the pass bounds still apply.
 
+If a pass still hits the provider output/context limit, the controller now retries automatically with a focused subset of setup-critical files. The saved findings include a limitation noting that focused fallback was used.
+
 ## 6. Start, restart, and stop the portal
 
 Start from `agentic-simulation`:
@@ -407,7 +409,7 @@ Shared-host examples are in [deployment](deployment): an nginx example, a portal
 | [platform/storage.py](platform/storage.py) and [platform/auth.py](platform/auth.py) | State, approval, and login tokens. |
 | [tests](tests) | Tests of this platform, not tests of an uploaded application. |
 
-Intake limits are 64 MiB and 10,000 files combined, and 8 MiB for one stored file. Analysis text reads are additionally bounded. Analysis and plans support up to 32 components and 32 services, 16 execution groups, 64 mock routes, and 32 seed files. These are host and contract limits, not a claim that five or six ZIP files is the maximum intake.
+There are no intake size or file-count limits on uploaded ZIPs, repositories, or combined projects; the host's memory and disk are the only bound. The web server reads an upload fully into memory, and the nginx example sets `client_max_body_size 0` for the portal. Analysis text reads are still bounded per file (1 MiB). Analysis and plans support up to 32 components and 32 services, 16 execution groups, 64 mock routes, and 32 seed files. These are host and contract limits, not a claim that five or six ZIP files is the maximum intake.
 
 ## 14. Current boundaries
 

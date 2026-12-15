@@ -35,6 +35,10 @@ from platform.storage import approval_digest, approved_source
 
 
 _IDLE_OPERATION_SECONDS = 360
+_AUTO_SCOPE_FILE_LIMIT = 240
+_AUTO_SCOPE_BYTE_LIMIT = 4 * 1024 * 1024
+_AUTO_SCOPE_RETRY_LIMIT = 2
+_SCOPE_LIMIT_MESSAGE = "narrow the source selection and retry"
 
 
 class _ProjectRevision:
@@ -210,18 +214,77 @@ class Controller:
 
     def _project_files(self, user: str, project: dict) -> dict[str, dict[str, bytes]]:
         repositories = {}
-        total_bytes, total_files = 0, 0
         for repository in project["repositories"]:
             directory, metadata = self.sources.get(repository["source_id"], user, verify=False)
             files = source_files(directory)
             if metadata["source_digest"] != repository["source_digest"] or source_digest(files) != repository["source_digest"]:
                 raise RunnerError("A project source changed. Import the source again before analysis or setup.")
-            total_bytes += sum(map(len, files.values()))
-            total_files += len(files)
-            if total_bytes > 64 * 1024 * 1024 or total_files > 10000:
-                raise RunnerError("Combined project source exceeds 64 MiB or 10,000 files.")
             repositories[repository["repository_id"]] = files
         return repositories
+
+    @staticmethod
+    def _scope_retryable(error: RunnerError) -> bool:
+        return _SCOPE_LIMIT_MESSAGE in str(error).casefold()
+
+    @staticmethod
+    def _focused_repositories(repositories: dict[str, dict[str, bytes]], *,
+                              file_limit: int, byte_limit: int) -> tuple[dict[str, dict[str, bytes]], bool]:
+        from platform.agent.settings import _source_priority
+
+        focused = {}
+        reduced = False
+        for repository_id, files in repositories.items():
+            ordered = sorted(files, key=lambda path: (_source_priority(path), path.count("/"), path))
+            selected = {}
+            total = 0
+            for path in ordered:
+                content = files[path]
+                if selected and (len(selected) >= file_limit or total + len(content) > byte_limit):
+                    reduced = True
+                    continue
+                selected[path] = content
+                total += len(content)
+            if not selected and ordered:
+                selected[ordered[0]] = files[ordered[0]]
+            if len(selected) != len(files):
+                reduced = True
+            focused[repository_id] = selected
+        return focused, reduced
+
+    def _analyze_with_fallback(self, repositories: dict[str, dict[str, bytes]], settings: AgentSettings, progress) -> dict:
+        try:
+            return analyze(repositories, self.shutdown, progress, settings)
+        except RunnerError as first:
+            if not self._scope_retryable(first):
+                raise
+            last_error = first
+            for attempt in range(_AUTO_SCOPE_RETRY_LIMIT):
+                divisor = 2 ** attempt
+                focused, reduced = self._focused_repositories(
+                    repositories,
+                    file_limit=max(24, _AUTO_SCOPE_FILE_LIMIT // divisor),
+                    byte_limit=max(512 * 1024, _AUTO_SCOPE_BYTE_LIMIT // divisor),
+                )
+                if not reduced:
+                    break
+                if progress:
+                    progress(
+                        f"Model output/context limit reached. Retrying with a focused pass over setup-critical files "
+                        f"(attempt {attempt + 1}/{_AUTO_SCOPE_RETRY_LIMIT})."
+                    )
+                try:
+                    result = analyze(focused, self.shutdown, progress, settings)
+                except RunnerError as retry_error:
+                    last_error = retry_error
+                    if not self._scope_retryable(retry_error):
+                        raise
+                    continue
+                result.setdefault("limitations", []).append(
+                    "Automatic focused-analysis fallback was used after a model output/context limit. "
+                    "The result prioritizes setup-critical files; rerun on a narrower user-selected scope for deeper coverage."
+                )
+                return result
+            raise last_error
 
     def analyze_project(self, user: str, project_id: str, data: dict) -> dict:
         if set(data) != {"revision"}:
@@ -253,7 +316,7 @@ class Controller:
 
         try:
             repositories = self._project_files(user, project)
-            result = analyze(repositories, self.shutdown, revision.progress, settings)
+            result = self._analyze_with_fallback(repositories, settings, revision.progress)
             apply_source_versions(result, repositories)
             stabilize_questions(result, repositories)
             apply_mock_policy(result, project.get("inputs"))

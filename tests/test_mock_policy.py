@@ -91,6 +91,22 @@ class MockPolicyTests(unittest.TestCase):
         apply_mock_policy(findings, inputs)
         self.assertEqual(findings["blockers"], [blocker])
 
+    def test_stale_dependency_blocker_is_removed_after_emulator_assignment(self):
+        findings = copy.deepcopy(self.findings)
+        evidence = findings["components"][0]["evidence"]
+        findings["components"][0]["dependencies"].append({
+            "name": "LDAP directory",
+            "provisioning": "emulated",
+            "reason": "Directory auth",
+            "capabilities": ["ldap read"],
+            "evidence": evidence,
+            "local_assessment": {"candidate": "osixia/openldap", "outcome": "compatible",
+                                 "reason": "The platform runs an emulator for this capability.", "unmet_capabilities": []},
+        })
+        findings["blockers"] = ["Resolve dependency web/LDAP directory before requesting inputs."]
+        self.assertTrue(apply_mock_policy(findings))
+        self.assertEqual(findings["blockers"], [])
+
     def test_external_dependencies_are_mocked_by_default_and_switchable_to_real(self):
         analysis = copy.deepcopy(self.findings)
         self.assertEqual([item["dependency"] for item in mockable_dependencies(analysis)], ["Azure OpenAI"])

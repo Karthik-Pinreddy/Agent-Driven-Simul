@@ -129,7 +129,7 @@ def create_servers(controller: Controller, config: WebConfig, *, portal_port: in
                 raise RequestError(400, "Invalid request cookies.") from None
             return cookie[name].value if name in cookie else ""
 
-        def body(self, maximum: int) -> bytes:
+        def body(self, maximum: int | None) -> bytes:
             if self.headers.get("Transfer-Encoding"):
                 raise RequestError(400, "Chunked request bodies are not supported.")
             if len(self.headers.get_all("Content-Length", [])) > 1:
@@ -138,7 +138,7 @@ def create_servers(controller: Controller, config: WebConfig, *, portal_port: in
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 raise RequestError(400, "Invalid Content-Length.") from None
-            if not 0 <= length <= maximum:
+            if length < 0 or (maximum is not None and length > maximum):
                 raise RequestError(413, "Request exceeds the configured size limit.")
             data = bytearray()
             while len(data) < length:
@@ -257,7 +257,7 @@ def create_servers(controller: Controller, config: WebConfig, *, portal_port: in
                 controller.auth.logout(self.cookie(portal_cookie))
                 self.json_reply({"signed_out": True}, headers={"Set-Cookie": self.set_cookie(portal_cookie, "", 0)})
             elif path == "/api/sources/zip" and self.command == "POST":
-                self.json_reply(controller.import_zip(user, self.body(64 * 1024 * 1024), self.headers.get("X-Filename", "source.zip")), 201)
+                self.json_reply(controller.import_zip(user, self.body(None), self.headers.get("X-Filename", "source.zip")), 201)
             elif path == "/api/sources/git" and self.command == "POST":
                 self.json_reply(controller.import_git(user, self.json_body()), 201)
             elif path == "/api/sources" and self.command == "GET":
